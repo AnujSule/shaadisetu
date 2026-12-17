@@ -389,13 +389,20 @@ def generate_demo_dataset(
     guests: list[Guest] = []
     guest_seq = 0
     for grp in _GROUP_BLUEPRINTS:
+        used_first_names: set[str] = set()
         for member_idx in range(grp.size):
             guest_seq += 1
-            first = _FIRST_NAMES[(guest_seq * 7 + rng.randint(0, 15)) % len(_FIRST_NAMES)]
+            start_idx = (guest_seq * 7 + rng.randint(0, 15)) % len(_FIRST_NAMES)
+            first = _FIRST_NAMES[start_idx]
+            for offset in range(len(_FIRST_NAMES)):
+                candidate = _FIRST_NAMES[(start_idx + offset) % len(_FIRST_NAMES)]
+                if candidate not in used_first_names:
+                    first = candidate
+                    break
+            used_first_names.add(first)
+
             elderly = member_idx < grp.elderly_count
             wheelchair = member_idx < grp.wheelchair_count
-            if elderly:
-                first = f"{first}"
             meal_tag = _MEAL_TAGS[(guest_seq + rng.randint(0, 3)) % len(_MEAL_TAGS)]
             if elderly and meal_tag == "Non-Veg" and rng.random() < 0.5:
                 meal_tag = "Vegetarian"

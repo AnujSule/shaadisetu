@@ -14,9 +14,13 @@ from app.models.domain import (
     IsoDateStr,
     NonEmptyStr,
     OptionalCleanStr,
+    PlanStatus,
+    PlanTrigger,
     RsvpStatus,
     SeatAssignment,
     SeatingPlan,
+    SeatingPlanSummary,
+    OptimizerWeights,
     Side,
     TableShape,
     VenueTable,
@@ -71,6 +75,7 @@ class EventSummaryStats(BaseModel):
 
     total_guests: int = 0
     confirmed_guests: int = 0
+    pending_guests: int = 0
     late_rsvp_guests: int = 0
     declined_guests: int = 0
     elderly_guests: int = 0
@@ -215,3 +220,66 @@ class SeedDemoResponse(BaseModel):
     guests_count: int
     conflicts_count: int
     event: Event
+
+
+# --- Seating Optimization API Schemas ---
+
+
+class PreviousAssignmentInput(BaseModel):
+    """Soft previous guest-to-table assignment used to minimize re-optimization churn."""
+
+    guest_id: EntityId
+    table_id: EntityId
+    is_locked: bool = False
+
+
+class LockedAssignmentInput(BaseModel):
+    """Hard pinned guest-to-table assignment enforced by the solver."""
+
+    guest_id: EntityId
+    table_id: EntityId
+    is_locked: bool = True
+
+
+AssignmentLockInput = LockedAssignmentInput
+
+
+class OptimizePlanRequest(BaseModel):
+    """Configuration payload for generating a seating plan."""
+
+    time_limit_sec: float = Field(default=10.0, gt=0.0, le=120.0)
+    random_seed: Optional[int] = Field(default=42, ge=0, le=2_147_483_647)
+    num_search_workers: int = Field(default=4, ge=1, le=16)
+    trigger: PlanTrigger = PlanTrigger.INITIAL
+    weights: OptimizerWeights = Field(default_factory=OptimizerWeights)
+    previous_plan_id: Optional[EntityId] = None
+    previous_assignments: list[PreviousAssignmentInput] = Field(default_factory=list)
+    locked_assignments: list[LockedAssignmentInput] = Field(default_factory=list)
+    persist: bool = True
+
+
+class OptimizePlanResponse(BaseModel):
+    """Structured result of running the seating optimizer for an event."""
+
+    status: PlanStatus
+    persisted: bool
+    plan: Optional[SeatingPlan] = None
+    assignments: list[SeatAssignment] = Field(default_factory=list)
+    summary: SeatingPlanSummary
+    diagnostics: list[dict[str, object]] = Field(default_factory=list)
+
+
+class PlanDetailResponse(BaseModel):
+    """Persisted seating plan with its individual SeatAssignment records."""
+
+    plan: SeatingPlan
+    assignments: list[SeatAssignment]
+    summary: Optional[SeatingPlanSummary] = None
+
+
+class PlanListResponse(BaseModel):
+    """Cursor-paginated list of persisted seating plans."""
+
+    items: list[SeatingPlan]
+    next_cursor: Optional[str] = None
+    limit: int

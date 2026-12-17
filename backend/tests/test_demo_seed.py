@@ -37,6 +37,7 @@ def test_demo_seed_generates_consistent_400_guest_dataset(client: TestClient) ->
     summary = ws["summary"]
 
     assert len(guests) == 400
+    assert len({(g["group_id"], g["name"]) for g in guests}) == 400
     assert len(tables) == 44
     assert len(conflicts) == 15
 

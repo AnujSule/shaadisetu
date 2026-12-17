@@ -81,6 +81,7 @@ class Side(str, Enum):
 
 class RsvpStatus(str, Enum):
     CONFIRMED = "confirmed"
+    PENDING = "pending"
     LATE_RSVP = "late_rsvp"
     DECLINED = "declined"
 
@@ -100,6 +101,8 @@ class PlanStatus(str, Enum):
     OPTIMAL = "optimal"
     FEASIBLE = "feasible"
     INFEASIBLE = "infeasible"
+    UNKNOWN = "unknown"
+    MODEL_INVALID = "model_invalid"
 
 
 class VenueZone(BaseModel):
@@ -228,6 +231,62 @@ class SeatAssignment(BaseModel):
     changed_from_table_id: Optional[EntityId] = None
     reasons: list[str] = Field(default_factory=list)
     soft_penalties: list[str] = Field(default_factory=list)
+
+
+class OptimizerWeights(BaseModel):
+    """Configurable integer weights for CP-SAT soft objective terms."""
+
+    group_split_weight: int = Field(default=100, ge=0, le=10000)
+    elderly_comfort_weight: int = Field(default=35, ge=0, le=10000)
+    occupancy_imbalance_weight: int = Field(default=10, ge=0, le=10000)
+    side_cohesion_weight: int = Field(default=5, ge=0, le=10000)
+    churn_weight: int = Field(default=80, ge=0, le=10000)
+
+
+class TableOccupancy(BaseModel):
+    """Per-table seat utilization statistics in a seating plan."""
+
+    table_id: EntityId
+    label: str
+    capacity: int
+    assigned_count: int
+    utilization_pct: float
+
+
+class SeatingPlanSummary(BaseModel):
+    """Structured summary metrics for a seating optimization run.
+
+    Group cohesion metric definition:
+      For each non-singleton confirmed group k (size n_k >= 2), let m_k be the
+      largest subgroup seated together at any single table. Group cohesion is
+      c_k = (m_k - 1) / (n_k - 1) in [0, 1]. ``group_cohesion_pct`` is the
+      unweighted arithmetic mean of c_k * 100 across all groups with n_k >= 2
+      (100.0 if no multi-member groups exist). Singleton groups cannot split and
+      are excluded. Note: if a group exceeds max single-table capacity, 100%
+      cohesion is physically unattainable, and c_k depends only on the largest
+      subgroup m_k; ``group_split_count`` reports total extra table splits.
+    """
+
+    total_confirmed_guests: int
+    assigned_guests: int
+    unassigned_guests: int
+    tables_used: int
+    total_tables: int
+    total_available_seats: int
+    occupancy_pct: float
+    table_occupancies: list[TableOccupancy] = Field(default_factory=list)
+    solver_status: PlanStatus
+    objective_score: Optional[float] = None
+    recomputed_objective_score: Optional[float] = None
+    group_cohesion_pct: float = 100.0
+    group_split_count: int = 0
+    elderly_comfort_pct: float = 100.0
+    stability_pct: float = 100.0
+    execution_time_ms: float = 0.0
+    optimality_proven: bool = False
+    num_variables: int = 0
+    num_constraints: int = 0
+    churn_count: int = 0
 
 
 class GuestFilter(BaseModel):

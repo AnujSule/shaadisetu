@@ -37,6 +37,7 @@ def compute_event_summary(
     return EventSummaryStats(
         total_guests=len(guests),
         confirmed_guests=sum(1 for g in guests if g.rsvp_status == RsvpStatus.CONFIRMED),
+        pending_guests=sum(1 for g in guests if g.rsvp_status == RsvpStatus.PENDING),
         late_rsvp_guests=sum(1 for g in guests if g.rsvp_status == RsvpStatus.LATE_RSVP),
         declined_guests=sum(1 for g in guests if g.rsvp_status == RsvpStatus.DECLINED),
         elderly_guests=sum(1 for g in guests if g.is_elderly),
