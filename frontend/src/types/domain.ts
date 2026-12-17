@@ -103,6 +103,47 @@ export interface SeatAssignment {
   soft_penalties: string[];
 }
 
+export interface EventSummaryStats {
+  total_guests: number;
+  confirmed_guests: number;
+  late_rsvp_guests: number;
+  declined_guests: number;
+  elderly_guests: number;
+  wheelchair_guests: number;
+  group_count: number;
+  total_tables: number;
+  total_capacity: number;
+  accessible_tables: number;
+  accessible_capacity: number;
+  conflict_count: number;
+}
+
+export interface EventWorkspace {
+  event: Event;
+  tables: VenueTable[];
+  guests: Guest[];
+  conflicts: GuestConflict[];
+  summary: EventSummaryStats;
+  active_plan: SeatingPlan | null;
+  active_assignments: SeatAssignment[];
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  next_cursor: string | null;
+  limit: number;
+}
+
+export interface SeedDemoResponse {
+  event_id: string;
+  created: boolean;
+  seed: number;
+  tables_count: number;
+  guests_count: number;
+  conflicts_count: number;
+  event: Event;
+}
+
 export interface HealthResponse {
   status: "ok";
   service: string;
@@ -111,4 +152,74 @@ export interface HealthResponse {
   storage_backend: string;
   python_version: string;
   timestamp: string;
+}
+
+export interface EventCreateInput {
+  name: string;
+  date: string;
+  venue_name: string;
+  zones?: VenueZone[];
+}
+
+export interface EventUpdateInput {
+  name?: string;
+  date?: string;
+  venue_name?: string;
+  status?: string;
+}
+
+export interface GuestCreateInput {
+  name: string;
+  side: Side;
+  group_id: string;
+  rsvp_status: RsvpStatus;
+  is_elderly: boolean;
+  needs_wheelchair: boolean;
+  vip_tier: number;
+  meal_tag?: string | null;
+  notes?: string | null;
+}
+
+export interface GuestUpdateInput {
+  name?: string;
+  side?: Side;
+  group_id?: string;
+  rsvp_status?: RsvpStatus;
+  is_elderly?: boolean;
+  needs_wheelchair?: boolean;
+  vip_tier?: number;
+  meal_tag?: string | null;
+  notes?: string | null;
+}
+
+export interface GuestQueryParams {
+  limit?: number;
+  cursor?: string | null;
+  search?: string;
+  group_id?: string;
+  rsvp_status?: RsvpStatus | "";
+  side?: Side | "";
+  is_elderly?: boolean | null;
+  needs_wheelchair?: boolean | null;
+  meal_tag?: string;
+}
+
+export interface TableUpsertInput {
+  table_id?: string;
+  label: string;
+  capacity: number;
+  shape: TableShape;
+  x: number;
+  y: number;
+  zone_id?: string | null;
+  is_wheelchair_accessible: boolean;
+  is_warm_comfort: boolean;
+  away_from_draughts: boolean;
+  vip_priority: number;
+}
+
+export interface ConflictCreateInput {
+  guest_a_id: string;
+  guest_b_id: string;
+  reason?: string | null;
 }

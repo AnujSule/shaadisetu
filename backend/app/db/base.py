@@ -8,6 +8,7 @@ from app.models.domain import (
     EventWorkspace,
     Guest,
     GuestConflict,
+    GuestFilter,
     PageResult,
     SeatAssignment,
     SeatingPlan,
@@ -42,7 +43,18 @@ class EventRepository(ABC):
 
     # --- Tables ---
     @abstractmethod
-    def put_tables(self, event_id: str, tables: list[VenueTable]) -> list[VenueTable]: ...
+    def put_tables(
+        self, event_id: str, tables: list[VenueTable], *, replace: bool = False
+    ) -> list[VenueTable]: ...
+
+    @abstractmethod
+    def upsert_table(self, table: VenueTable) -> VenueTable: ...
+
+    @abstractmethod
+    def get_table(self, event_id: str, table_id: str) -> Optional[VenueTable]: ...
+
+    @abstractmethod
+    def delete_table(self, event_id: str, table_id: str) -> bool: ...
 
     @abstractmethod
     def list_tables(
@@ -54,6 +66,9 @@ class EventRepository(ABC):
     def upsert_guest(self, guest: Guest) -> Guest: ...
 
     @abstractmethod
+    def replace_guests(self, event_id: str, guests: list[Guest]) -> list[Guest]: ...
+
+    @abstractmethod
     def get_guest(self, event_id: str, guest_id: str) -> Optional[Guest]: ...
 
     @abstractmethod
@@ -61,7 +76,12 @@ class EventRepository(ABC):
 
     @abstractmethod
     def list_guests(
-        self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
+        self,
+        event_id: str,
+        *,
+        limit: int = 100,
+        cursor: Optional[str] = None,
+        guest_filter: Optional[GuestFilter] = None,
     ) -> PageResult[Guest]: ...
 
     # --- Conflicts ---
@@ -69,7 +89,23 @@ class EventRepository(ABC):
     def upsert_conflict(self, conflict: GuestConflict) -> GuestConflict: ...
 
     @abstractmethod
+    def replace_conflicts(
+        self, event_id: str, conflicts: list[GuestConflict]
+    ) -> list[GuestConflict]: ...
+
+    @abstractmethod
+    def get_conflict(self, event_id: str, conflict_id: str) -> Optional[GuestConflict]: ...
+
+    @abstractmethod
+    def find_conflict_by_pair(
+        self, event_id: str, guest_a_id: str, guest_b_id: str
+    ) -> Optional[GuestConflict]: ...
+
+    @abstractmethod
     def delete_conflict(self, event_id: str, conflict_id: str) -> bool: ...
+
+    @abstractmethod
+    def delete_conflicts_for_guest(self, event_id: str, guest_id: str) -> int: ...
 
     @abstractmethod
     def list_conflicts(

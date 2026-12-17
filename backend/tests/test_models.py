@@ -1,5 +1,7 @@
 """Tests for Pydantic configuration and domain models."""
 
+import uuid
+
 import pytest
 from pydantic import ValidationError
 
@@ -14,7 +16,16 @@ from app.models.domain import (
     SeatingPlan,
     Side,
     VenueTable,
+    VenueZone,
 )
+
+EV1 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-ev1"))
+G_ALPHA = "00000000-0000-4000-8000-000000000001"
+G_ZETA = "00000000-0000-4000-8000-000000000002"
+T1 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-t1"))
+P1 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-p1"))
+C1 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-c1"))
+C2 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-c2"))
 
 
 def test_settings_defaults() -> None:
@@ -26,37 +37,37 @@ def test_settings_defaults() -> None:
 
 def test_guest_conflict_canonical_ordering_and_distinct_check() -> None:
     conflict = GuestConflict(
-        conflict_id="c1",
-        event_id="ev1",
-        guest_a_id="g_zeta",
-        guest_b_id="g_alpha",
+        conflict_id=C1,
+        event_id=EV1,
+        guest_a_id=G_ZETA,
+        guest_b_id=G_ALPHA,
         reason="Rival cousins",
     )
-    assert conflict.guest_a_id == "g_alpha"
-    assert conflict.guest_b_id == "g_zeta"
+    assert conflict.guest_a_id == G_ALPHA
+    assert conflict.guest_b_id == G_ZETA
 
     with pytest.raises(ValidationError):
         GuestConflict(
-            conflict_id="c2",
-            event_id="ev1",
-            guest_a_id="g1",
-            guest_b_id="g1",
+            conflict_id=C2,
+            event_id=EV1,
+            guest_a_id=G_ALPHA,
+            guest_b_id=G_ALPHA,
         )
 
 
 def test_seating_plan_keeps_assignments_decoupled() -> None:
     plan = SeatingPlan(
-        plan_id="p1",
-        event_id="ev1",
+        plan_id=P1,
+        event_id=EV1,
         version=1,
         status=PlanStatus.OPTIMAL,
         satisfaction_pct=96.5,
     )
     assignment = SeatAssignment(
-        plan_id="p1",
-        event_id="ev1",
-        guest_id="g1",
-        table_id="t1",
+        plan_id=P1,
+        event_id=EV1,
+        guest_id=G_ALPHA,
+        table_id=T1,
         seat_index=0,
         reasons=["Seated with family group"],
     )
@@ -66,20 +77,22 @@ def test_seating_plan_keeps_assignments_decoupled() -> None:
 
 def test_domain_models_validate_constraints() -> None:
     event = Event(
-        event_id="ev1",
+        event_id=EV1,
         name="Rohan & Meera Reception",
         date="2026-12-20",
         venue_name="Taj Palace Ballroom",
+        zones=[VenueZone(zone_id="z1", name="VIP Front")],
     )
     table = VenueTable(
-        table_id="t1",
+        table_id=T1,
         event_id=event.event_id,
         label="Table 1",
         capacity=10,
+        zone_id="z1",
         is_wheelchair_accessible=True,
     )
     guest = Guest(
-        guest_id="g1",
+        guest_id=G_ALPHA,
         event_id=event.event_id,
         name="Dadi Ji",
         side=Side.BRIDE,
@@ -90,3 +103,37 @@ def test_domain_models_validate_constraints() -> None:
     )
     assert table.capacity == 10
     assert guest.needs_wheelchair is True
+
+
+def test_domain_rejects_invalid_uuid_date_and_capacity() -> None:
+    with pytest.raises(ValidationError):
+        Event(
+            event_id="not-a-uuid",
+            name="Bad Event",
+            date="2026-12-20",
+            venue_name="Hall",
+        )
+
+    with pytest.raises(ValidationError):
+        Event(
+            event_id=EV1,
+            name="Bad Date Event",
+            date="20-12-2026",
+            venue_name="Hall",
+        )
+
+    with pytest.raises(ValidationError):
+        VenueTable(
+            table_id=T1,
+            event_id=EV1,
+            label="Too Big",
+            capacity=50,
+        )
+
+    with pytest.raises(ValidationError):
+        Guest(
+            guest_id=G_ALPHA,
+            event_id=EV1,
+            name="   ",
+            group_id="grp",
+        )

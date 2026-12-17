@@ -11,6 +11,7 @@ from app.models.domain import (
     EventWorkspace,
     Guest,
     GuestConflict,
+    GuestFilter,
     PageResult,
     SeatAssignment,
     SeatingPlan,
@@ -44,6 +45,29 @@ def _paginate(items: list[T], *, limit: int, cursor: Optional[str]) -> PageResul
     page_items = items[start:end]
     next_cursor = _encode_cursor(end) if end < len(items) else None
     return PageResult(items=page_items, next_cursor=next_cursor, limit=limit)
+
+
+def _matches_guest_filter(guest: Guest, gf: Optional[GuestFilter]) -> bool:
+    if gf is None:
+        return True
+    if gf.search:
+        needle = gf.search.lower()
+        haystack = f"{guest.name} {guest.group_id} {guest.meal_tag or ''} {guest.notes or ''}".lower()
+        if needle not in haystack:
+            return False
+    if gf.group_id and guest.group_id.lower() != gf.group_id.lower():
+        return False
+    if gf.rsvp_status is not None and guest.rsvp_status != gf.rsvp_status:
+        return False
+    if gf.side is not None and guest.side != gf.side:
+        return False
+    if gf.is_elderly is not None and guest.is_elderly != gf.is_elderly:
+        return False
+    if gf.needs_wheelchair is not None and guest.needs_wheelchair != gf.needs_wheelchair:
+        return False
+    if gf.meal_tag and (guest.meal_tag or "").lower() != gf.meal_tag.lower():
+        return False
+    return True
 
 
 class InMemoryRepository(EventRepository):
@@ -87,23 +111,47 @@ class InMemoryRepository(EventRepository):
         with self._lock:
             ordered = [
                 e.model_copy(deep=True)
-                for e in sorted(self._events.values(), key=lambda x: x.event_id)
+                for e in sorted(self._events.values(), key=lambda x: (x.created_at, x.event_id))
             ]
             return _paginate(ordered, limit=limit, cursor=cursor)
 
     # --- Tables ---
-    def put_tables(self, event_id: str, tables: list[VenueTable]) -> list[VenueTable]:
+    def put_tables(
+        self, event_id: str, tables: list[VenueTable], *, replace: bool = False
+    ) -> list[VenueTable]:
         with self._lock:
             if event_id not in self._events:
                 raise KeyError(f"Event '{event_id}' not found")
-            event_tables = self._tables[event_id]
+            event_tables = {} if replace else dict(self._tables[event_id])
             for table in tables:
                 if table.event_id != event_id:
                     raise ValueError(
                         f"Table '{table.table_id}' event_id '{table.event_id}' != '{event_id}'"
                     )
                 event_tables[table.table_id] = table.model_copy(deep=True)
+            self._tables[event_id] = event_tables
             return [t.model_copy(deep=True) for t in tables]
+
+    def upsert_table(self, table: VenueTable) -> VenueTable:
+        with self._lock:
+            if table.event_id not in self._events:
+                raise KeyError(f"Event '{table.event_id}' not found")
+            stored = table.model_copy(deep=True)
+            self._tables[table.event_id][table.table_id] = stored
+            return stored.model_copy(deep=True)
+
+    def get_table(self, event_id: str, table_id: str) -> Optional[VenueTable]:
+        with self._lock:
+            table = self._tables.get(event_id, {}).get(table_id)
+            return table.model_copy(deep=True) if table else None
+
+    def delete_table(self, event_id: str, table_id: str) -> bool:
+        with self._lock:
+            tables = self._tables.get(event_id)
+            if not tables or table_id not in tables:
+                return False
+            del tables[table_id]
+            return True
 
     def list_tables(
         self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
@@ -111,7 +159,10 @@ class InMemoryRepository(EventRepository):
         with self._lock:
             ordered = [
                 t.model_copy(deep=True)
-                for t in sorted(self._tables.get(event_id, {}).values(), key=lambda x: x.table_id)
+                for t in sorted(
+                    self._tables.get(event_id, {}).values(),
+                    key=lambda x: (x.label, x.table_id),
+                )
             ]
             return _paginate(ordered, limit=limit, cursor=cursor)
 
@@ -123,6 +174,20 @@ class InMemoryRepository(EventRepository):
             stored = guest.model_copy(deep=True)
             self._guests[guest.event_id][guest.guest_id] = stored
             return stored.model_copy(deep=True)
+
+    def replace_guests(self, event_id: str, guests: list[Guest]) -> list[Guest]:
+        with self._lock:
+            if event_id not in self._events:
+                raise KeyError(f"Event '{event_id}' not found")
+            bucket: dict[str, Guest] = {}
+            for guest in guests:
+                if guest.event_id != event_id:
+                    raise ValueError(
+                        f"Guest '{guest.guest_id}' event_id '{guest.event_id}' != '{event_id}'"
+                    )
+                bucket[guest.guest_id] = guest.model_copy(deep=True)
+            self._guests[event_id] = bucket
+            return [g.model_copy(deep=True) for g in guests]
 
     def get_guest(self, event_id: str, guest_id: str) -> Optional[Guest]:
         with self._lock:
@@ -138,12 +203,21 @@ class InMemoryRepository(EventRepository):
             return True
 
     def list_guests(
-        self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
+        self,
+        event_id: str,
+        *,
+        limit: int = 100,
+        cursor: Optional[str] = None,
+        guest_filter: Optional[GuestFilter] = None,
     ) -> PageResult[Guest]:
         with self._lock:
             ordered = [
                 g.model_copy(deep=True)
-                for g in sorted(self._guests.get(event_id, {}).values(), key=lambda x: x.guest_id)
+                for g in sorted(
+                    self._guests.get(event_id, {}).values(),
+                    key=lambda x: (x.name.lower(), x.guest_id),
+                )
+                if _matches_guest_filter(g, guest_filter)
             ]
             return _paginate(ordered, limit=limit, cursor=cursor)
 
@@ -156,6 +230,37 @@ class InMemoryRepository(EventRepository):
             self._conflicts[conflict.event_id][conflict.conflict_id] = stored
             return stored.model_copy(deep=True)
 
+    def replace_conflicts(
+        self, event_id: str, conflicts: list[GuestConflict]
+    ) -> list[GuestConflict]:
+        with self._lock:
+            if event_id not in self._events:
+                raise KeyError(f"Event '{event_id}' not found")
+            bucket: dict[str, GuestConflict] = {}
+            for conflict in conflicts:
+                if conflict.event_id != event_id:
+                    raise ValueError(
+                        f"Conflict '{conflict.conflict_id}' event_id '{conflict.event_id}' != '{event_id}'"
+                    )
+                bucket[conflict.conflict_id] = conflict.model_copy(deep=True)
+            self._conflicts[event_id] = bucket
+            return [c.model_copy(deep=True) for c in conflicts]
+
+    def get_conflict(self, event_id: str, conflict_id: str) -> Optional[GuestConflict]:
+        with self._lock:
+            conflict = self._conflicts.get(event_id, {}).get(conflict_id)
+            return conflict.model_copy(deep=True) if conflict else None
+
+    def find_conflict_by_pair(
+        self, event_id: str, guest_a_id: str, guest_b_id: str
+    ) -> Optional[GuestConflict]:
+        low, high = (guest_a_id, guest_b_id) if guest_a_id <= guest_b_id else (guest_b_id, guest_a_id)
+        with self._lock:
+            for conflict in self._conflicts.get(event_id, {}).values():
+                if conflict.guest_a_id == low and conflict.guest_b_id == high:
+                    return conflict.model_copy(deep=True)
+            return None
+
     def delete_conflict(self, event_id: str, conflict_id: str) -> bool:
         with self._lock:
             conflicts = self._conflicts.get(event_id)
@@ -164,6 +269,20 @@ class InMemoryRepository(EventRepository):
             del conflicts[conflict_id]
             return True
 
+    def delete_conflicts_for_guest(self, event_id: str, guest_id: str) -> int:
+        with self._lock:
+            conflicts = self._conflicts.get(event_id)
+            if not conflicts:
+                return 0
+            to_delete = [
+                cid
+                for cid, c in conflicts.items()
+                if c.guest_a_id == guest_id or c.guest_b_id == guest_id
+            ]
+            for cid in to_delete:
+                del conflicts[cid]
+            return len(to_delete)
+
     def list_conflicts(
         self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
     ) -> PageResult[GuestConflict]:
@@ -171,7 +290,8 @@ class InMemoryRepository(EventRepository):
             ordered = [
                 c.model_copy(deep=True)
                 for c in sorted(
-                    self._conflicts.get(event_id, {}).values(), key=lambda x: x.conflict_id
+                    self._conflicts.get(event_id, {}).values(),
+                    key=lambda x: (x.guest_a_id, x.guest_b_id, x.conflict_id),
                 )
             ]
             return _paginate(ordered, limit=limit, cursor=cursor)

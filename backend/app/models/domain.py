@@ -1,12 +1,76 @@
 """Domain models for ShaadiSetu wedding seating optimization."""
 
+from datetime import date as dt_date
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Generic, Optional, TypeVar
+import math
+from typing import Annotated, Generic, Optional, TypeVar
+import uuid
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 T = TypeVar("T")
+
+
+def _validate_uuid(value: object) -> str:
+    """Validate and normalize an identifier as a canonical UUID string."""
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        try:
+            return str(uuid.UUID(stripped))
+        except ValueError as exc:
+            raise ValueError(f"Must be a valid UUID, got '{value}'") from exc
+    raise ValueError(f"Must be a valid UUID string, got {type(value).__name__}")
+
+
+def _strip_non_empty(value: object) -> str:
+    """Ensure text fields are non-empty after stripping whitespace."""
+    if not isinstance(value, str):
+        raise ValueError("Value must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Value must not be empty or whitespace")
+    return stripped
+
+
+def _strip_optional(value: object) -> Optional[str]:
+    """Normalize blank optional strings to None."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Value must be a string or None")
+    stripped = value.strip()
+    return stripped or None
+
+
+def _validate_iso_date(value: object) -> str:
+    """Validate ISO YYYY-MM-DD wedding date."""
+    if isinstance(value, dt_date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, str):
+        stripped = value.strip()
+        try:
+            return dt_date.fromisoformat(stripped).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"Date must be ISO YYYY-MM-DD format, got '{value}'") from exc
+    raise ValueError("Date must be an ISO YYYY-MM-DD string")
+
+
+def _validate_finite(value: object) -> float:
+    """Ensure numeric coordinates are finite floats."""
+    num = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(num):
+        raise ValueError("Coordinate must be a finite number")
+    return num
+
+
+EntityId = Annotated[str, BeforeValidator(_validate_uuid)]
+NonEmptyStr = Annotated[str, BeforeValidator(_strip_non_empty)]
+OptionalCleanStr = Annotated[Optional[str], BeforeValidator(_strip_optional)]
+IsoDateStr = Annotated[str, BeforeValidator(_validate_iso_date)]
+FiniteCoord = Annotated[float, BeforeValidator(_validate_finite)]
 
 
 class Side(str, Enum):
@@ -41,42 +105,51 @@ class PlanStatus(str, Enum):
 class VenueZone(BaseModel):
     """Physical zone inside the wedding venue floor plan."""
 
-    zone_id: str = Field(..., min_length=1)
-    name: str = Field(..., min_length=1)
+    zone_id: NonEmptyStr
+    name: NonEmptyStr
     is_warm: bool = True
     near_draught: bool = False
     near_stage: bool = False
     is_accessible_route: bool = True
-    x: float = 0.0
-    y: float = 0.0
-    width: float = Field(default=200.0, gt=0)
-    height: float = Field(default=200.0, gt=0)
+    x: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    y: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    width: FiniteCoord = Field(default=200.0, gt=0.0, le=5000.0)
+    height: FiniteCoord = Field(default=200.0, gt=0.0, le=5000.0)
 
 
 class Event(BaseModel):
     """Root wedding event container."""
 
-    event_id: str = Field(..., min_length=1)
-    name: str = Field(..., min_length=1)
-    date: str = Field(..., min_length=1)
-    venue_name: str = Field(..., min_length=1)
-    status: str = "draft"
-    active_plan_id: Optional[str] = None
+    event_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: NonEmptyStr
+    date: IsoDateStr
+    venue_name: NonEmptyStr
+    status: NonEmptyStr = "draft"
+    active_plan_id: Optional[EntityId] = None
     zones: list[VenueZone] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @model_validator(mode="after")
+    def validate_unique_zone_ids(self) -> "Event":
+        seen: set[str] = set()
+        for zone in self.zones:
+            if zone.zone_id in seen:
+                raise ValueError(f"Duplicate zone_id '{zone.zone_id}' in event zones")
+            seen.add(zone.zone_id)
+        return self
 
 
 class VenueTable(BaseModel):
     """Seating table placed on the venue floor plan."""
 
-    table_id: str = Field(..., min_length=1)
-    event_id: str = Field(..., min_length=1)
-    label: str = Field(..., min_length=1)
-    capacity: int = Field(..., ge=1, le=30)
+    table_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    label: NonEmptyStr
+    capacity: int = Field(..., ge=1, le=24)
     shape: TableShape = TableShape.ROUND
-    x: float = 0.0
-    y: float = 0.0
-    zone_id: Optional[str] = None
+    x: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    y: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    zone_id: OptionalCleanStr = None
     is_wheelchair_accessible: bool = False
     is_warm_comfort: bool = True
     away_from_draughts: bool = True
@@ -84,29 +157,29 @@ class VenueTable(BaseModel):
 
 
 class Guest(BaseModel):
-    """Wedding attendee with grouping, RSVP, and accessibility attributes."""
+    """Wedding attendee with grouping, RSVP, dietary, and accessibility attributes."""
 
-    guest_id: str = Field(..., min_length=1)
-    event_id: str = Field(..., min_length=1)
-    name: str = Field(..., min_length=1)
+    guest_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    name: NonEmptyStr
     side: Side = Side.MUTUAL
-    group_id: str = Field(..., min_length=1)
+    group_id: NonEmptyStr
     rsvp_status: RsvpStatus = RsvpStatus.CONFIRMED
     is_elderly: bool = False
     needs_wheelchair: bool = False
     vip_tier: int = Field(default=0, ge=0, le=3)
-    meal_tag: Optional[str] = None
-    notes: Optional[str] = None
+    meal_tag: OptionalCleanStr = None
+    notes: OptionalCleanStr = None
 
 
 class GuestConflict(BaseModel):
     """Symmetric pair of guests who must not be seated at the same table."""
 
-    conflict_id: str = Field(..., min_length=1)
-    event_id: str = Field(..., min_length=1)
-    guest_a_id: str = Field(..., min_length=1)
-    guest_b_id: str = Field(..., min_length=1)
-    reason: Optional[str] = None
+    conflict_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    guest_a_id: EntityId
+    guest_b_id: EntityId
+    reason: OptionalCleanStr = None
 
     @model_validator(mode="after")
     def validate_distinct_and_canonical(self) -> "GuestConflict":
@@ -120,17 +193,17 @@ class GuestConflict(BaseModel):
 class DiagnosticItem(BaseModel):
     """Structured feasibility diagnostic or constraint warning."""
 
-    code: str = Field(..., min_length=1)
+    code: NonEmptyStr
     severity: str = Field(default="error", pattern="^(error|warning|info)$")
-    message: str = Field(..., min_length=1)
+    message: NonEmptyStr
     details: dict[str, object] = Field(default_factory=dict)
 
 
 class SeatingPlan(BaseModel):
     """Plan metadata record (assignments stored as separate SeatAssignment items)."""
 
-    plan_id: str = Field(..., min_length=1)
-    event_id: str = Field(..., min_length=1)
+    plan_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
     version: int = Field(..., ge=1)
     trigger: PlanTrigger = PlanTrigger.INITIAL
     status: PlanStatus
@@ -146,15 +219,27 @@ class SeatingPlan(BaseModel):
 class SeatAssignment(BaseModel):
     """Individual seat assignment record for a guest within a seating plan."""
 
-    plan_id: str = Field(..., min_length=1)
-    event_id: str = Field(..., min_length=1)
-    guest_id: str = Field(..., min_length=1)
-    table_id: str = Field(..., min_length=1)
+    plan_id: EntityId
+    event_id: EntityId
+    guest_id: EntityId
+    table_id: EntityId
     seat_index: int = Field(..., ge=0)
     is_locked: bool = False
-    changed_from_table_id: Optional[str] = None
+    changed_from_table_id: Optional[EntityId] = None
     reasons: list[str] = Field(default_factory=list)
     soft_penalties: list[str] = Field(default_factory=list)
+
+
+class GuestFilter(BaseModel):
+    """Query filter criteria for guest listing."""
+
+    search: OptionalCleanStr = None
+    group_id: OptionalCleanStr = None
+    rsvp_status: Optional[RsvpStatus] = None
+    side: Optional[Side] = None
+    is_elderly: Optional[bool] = None
+    needs_wheelchair: Optional[bool] = None
+    meal_tag: OptionalCleanStr = None
 
 
 class PageResult(BaseModel, Generic[T]):
