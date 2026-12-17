@@ -1,0 +1,24 @@
+# Isolated workspace runtimes, environments, caches, and local data
+.tools/
+.venv/
+.cache/
+.local-data/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Frontend / Node artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local environment / OS files
+.env
+.env.*
+!.env.example
+.DS_Store
