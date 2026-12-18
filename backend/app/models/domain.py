@@ -208,6 +208,9 @@ class SeatingPlan(BaseModel):
     plan_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
     event_id: EntityId
     version: int = Field(..., ge=1)
+    revision: int = Field(default=1, ge=1)
+    baseline_plan_id: Optional[EntityId] = None
+    baseline_revision: Optional[int] = Field(default=None, ge=1)
     trigger: PlanTrigger = PlanTrigger.INITIAL
     status: PlanStatus
     objective_score: Optional[float] = None
@@ -217,6 +220,7 @@ class SeatingPlan(BaseModel):
     metrics: dict[str, float] = Field(default_factory=dict)
     diagnostics: list[DiagnosticItem] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class SeatAssignment(BaseModel):
@@ -228,6 +232,7 @@ class SeatAssignment(BaseModel):
     table_id: EntityId
     seat_index: int = Field(..., ge=0)
     is_locked: bool = False
+    is_manual: bool = False
     changed_from_table_id: Optional[EntityId] = None
     reasons: list[str] = Field(default_factory=list)
     soft_penalties: list[str] = Field(default_factory=list)

@@ -256,6 +256,7 @@ class OptimizePlanRequest(BaseModel):
     previous_assignments: list[PreviousAssignmentInput] = Field(default_factory=list)
     locked_assignments: list[LockedAssignmentInput] = Field(default_factory=list)
     persist: bool = True
+    activate: bool = True
 
 
 class OptimizePlanResponse(BaseModel):
@@ -283,3 +284,68 @@ class PlanListResponse(BaseModel):
     items: list[SeatingPlan]
     next_cursor: Optional[str] = None
     limit: int
+
+
+class ActivatePlanResponse(BaseModel):
+    """Result of explicitly activating a validated seating plan."""
+
+    event: Event
+    plan: SeatingPlan
+
+
+class MoveGuestRequest(BaseModel):
+    """Request to manually reassign a confirmed guest to another table."""
+
+    guest_id: EntityId
+    target_table_id: EntityId
+    lock_after_move: Optional[bool] = None
+
+
+class LockAssignmentRequest(BaseModel):
+    """Request to persist or clear a seat lock on a guest assignment."""
+
+    is_locked: bool
+
+
+class GuestAssignmentDiffItem(BaseModel):
+    """Per-guest diff entry comparing a candidate plan against a baseline plan."""
+
+    guest_id: EntityId
+    name: str
+    group_id: str
+    rsvp_status: RsvpStatus
+    baseline_table_id: Optional[EntityId] = None
+    baseline_table_label: Optional[str] = None
+    candidate_table_id: Optional[EntityId] = None
+    candidate_table_label: Optional[str] = None
+
+
+class TableOccupancyDelta(BaseModel):
+    """Per-table seat count change between baseline and candidate plans."""
+
+    table_id: EntityId
+    label: str
+    capacity: int
+    baseline_count: int
+    candidate_count: int
+    delta: int
+
+
+class PlanComparisonResponse(BaseModel):
+    """Server-side diff comparing a candidate plan against a baseline plan."""
+
+    baseline_plan_id: Optional[EntityId] = None
+    candidate_plan_id: EntityId
+    changed_count: int
+    unchanged_count: int
+    newly_assigned_count: int
+    removed_or_unconfirmed_count: int
+    unassigned_confirmed_count: int
+    baseline_group_cohesion_pct: Optional[float] = None
+    candidate_group_cohesion_pct: float
+    group_cohesion_delta_pct: Optional[float] = None
+    changed_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
+    newly_assigned_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
+    removed_or_unconfirmed_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
+    unassigned_confirmed_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
+    table_occupancy_deltas: list[TableOccupancyDelta] = Field(default_factory=list)

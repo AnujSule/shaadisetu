@@ -1,4 +1,5 @@
 import type {
+  ActivatePlanResponse,
   ConflictCreateInput,
   Event,
   EventCreateInput,
@@ -10,7 +11,14 @@ import type {
   GuestQueryParams,
   GuestUpdateInput,
   HealthResponse,
+  MoveGuestRequest,
+  OptimizePlanRequest,
+  OptimizePlanResponse,
   PaginatedResponse,
+  PlanComparisonResponse,
+  PlanDetailResponse,
+  SeatAssignment,
+  SeatingPlan,
   SeedDemoResponse,
   TableUpsertInput,
   VenueTable,
@@ -195,4 +203,89 @@ export function deleteConflict(eventId: string, conflictId: string): Promise<voi
   return apiFetch<void>(`/api/v1/events/${eventId}/conflicts/${conflictId}`, {
     method: "DELETE",
   });
+}
+
+export function optimizePlan(
+  eventId: string,
+  payload: OptimizePlanRequest
+): Promise<OptimizePlanResponse> {
+  return apiFetch<OptimizePlanResponse>(`/api/v1/events/${eventId}/optimize`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listPlans(
+  eventId: string,
+  limit = 50,
+  cursor?: string | null
+): Promise<PaginatedResponse<SeatingPlan>> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+  return apiFetch<PaginatedResponse<SeatingPlan>>(
+    `/api/v1/events/${eventId}/plans?${params.toString()}`
+  );
+}
+
+export function getPlanDetail(
+  eventId: string,
+  planId: string
+): Promise<PlanDetailResponse> {
+  return apiFetch<PlanDetailResponse>(`/api/v1/events/${eventId}/plans/${planId}`);
+}
+
+export function activatePlan(
+  eventId: string,
+  planId: string
+): Promise<ActivatePlanResponse> {
+  return apiFetch<ActivatePlanResponse>(
+    `/api/v1/events/${eventId}/plans/${planId}/activate`,
+    { method: "POST" }
+  );
+}
+
+export function moveGuestInPlan(
+  eventId: string,
+  planId: string,
+  payload: MoveGuestRequest
+): Promise<PlanDetailResponse> {
+  return apiFetch<PlanDetailResponse>(
+    `/api/v1/events/${eventId}/plans/${planId}/move`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function setAssignmentLock(
+  eventId: string,
+  planId: string,
+  guestId: string,
+  isLocked: boolean
+): Promise<SeatAssignment> {
+  return apiFetch<SeatAssignment>(
+    `/api/v1/events/${eventId}/plans/${planId}/assignments/${guestId}/lock`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ is_locked: isLocked }),
+    }
+  );
+}
+
+export function comparePlans(
+  eventId: string,
+  candidatePlanId: string,
+  baselinePlanId?: string | null
+): Promise<PlanComparisonResponse> {
+  const params = new URLSearchParams();
+  if (baselinePlanId) {
+    params.set("baseline_plan_id", baselinePlanId);
+  }
+  const qs = params.toString();
+  return apiFetch<PlanComparisonResponse>(
+    `/api/v1/events/${eventId}/plans/${candidatePlanId}/compare${qs ? `?${qs}` : ""}`
+  );
 }

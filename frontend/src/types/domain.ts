@@ -1,12 +1,17 @@
 export type Side = "bride" | "groom" | "mutual";
 
-export type RsvpStatus = "confirmed" | "late_rsvp" | "declined";
+export type RsvpStatus = "confirmed" | "pending" | "late_rsvp" | "declined";
 
 export type TableShape = "round" | "rect";
 
 export type PlanTrigger = "initial" | "late_rsvp" | "manual_edit";
 
-export type PlanStatus = "optimal" | "feasible" | "infeasible";
+export type PlanStatus =
+  | "optimal"
+  | "feasible"
+  | "infeasible"
+  | "unknown"
+  | "model_invalid";
 
 export interface VenueZone {
   zone_id: string;
@@ -80,6 +85,9 @@ export interface SeatingPlan {
   plan_id: string;
   event_id: string;
   version: number;
+  revision?: number;
+  baseline_plan_id?: string | null;
+  baseline_revision?: number | null;
   trigger: PlanTrigger;
   status: PlanStatus;
   objective_score: number | null;
@@ -89,6 +97,7 @@ export interface SeatingPlan {
   metrics: Record<string, number>;
   diagnostics: DiagnosticItem[];
   created_at: string;
+  updated_at?: string;
 }
 
 export interface SeatAssignment {
@@ -98,14 +107,55 @@ export interface SeatAssignment {
   table_id: string;
   seat_index: number;
   is_locked: boolean;
+  is_manual: boolean;
   changed_from_table_id: string | null;
   reasons: string[];
   soft_penalties: string[];
 }
 
+export interface OptimizerWeights {
+  group_split_weight: number;
+  elderly_comfort_weight: number;
+  occupancy_imbalance_weight: number;
+  side_cohesion_weight: number;
+  churn_weight: number;
+}
+
+export interface TableOccupancy {
+  table_id: string;
+  label: string;
+  capacity: number;
+  assigned_count: number;
+  utilization_pct: number;
+}
+
+export interface SeatingPlanSummary {
+  total_confirmed_guests: number;
+  assigned_guests: number;
+  unassigned_guests: number;
+  tables_used: number;
+  total_tables: number;
+  total_available_seats: number;
+  occupancy_pct: number;
+  table_occupancies: TableOccupancy[];
+  solver_status: PlanStatus;
+  objective_score: number | null;
+  recomputed_objective_score: number | null;
+  group_cohesion_pct: number;
+  group_split_count: number;
+  elderly_comfort_pct: number;
+  stability_pct: number;
+  execution_time_ms: number;
+  optimality_proven: boolean;
+  num_variables: number;
+  num_constraints: number;
+  churn_count: number;
+}
+
 export interface EventSummaryStats {
   total_guests: number;
   confirmed_guests: number;
+  pending_guests?: number;
   late_rsvp_guests: number;
   declined_guests: number;
   elderly_guests: number;
@@ -222,4 +272,87 @@ export interface ConflictCreateInput {
   guest_a_id: string;
   guest_b_id: string;
   reason?: string | null;
+}
+
+export interface AssignmentLockInput {
+  guest_id: string;
+  table_id: string;
+  is_locked: boolean;
+}
+
+export interface OptimizePlanRequest {
+  time_limit_sec?: number;
+  random_seed?: number | null;
+  num_search_workers?: number;
+  trigger?: PlanTrigger;
+  weights?: Partial<OptimizerWeights>;
+  previous_plan_id?: string | null;
+  previous_assignments?: AssignmentLockInput[];
+  locked_assignments?: AssignmentLockInput[];
+  persist?: boolean;
+  activate?: boolean;
+}
+
+export interface OptimizePlanResponse {
+  status: PlanStatus;
+  persisted: boolean;
+  plan: SeatingPlan | null;
+  assignments: SeatAssignment[];
+  summary: SeatingPlanSummary;
+  diagnostics: DiagnosticItem[];
+}
+
+export interface PlanDetailResponse {
+  plan: SeatingPlan;
+  assignments: SeatAssignment[];
+  summary: SeatingPlanSummary | null;
+}
+
+export interface ActivatePlanResponse {
+  event: Event;
+  plan: SeatingPlan;
+}
+
+export interface MoveGuestRequest {
+  guest_id: string;
+  target_table_id: string;
+  lock_after_move?: boolean | null;
+}
+
+export interface GuestAssignmentDiffItem {
+  guest_id: string;
+  name: string;
+  group_id: string;
+  rsvp_status: RsvpStatus;
+  baseline_table_id: string | null;
+  baseline_table_label: string | null;
+  candidate_table_id: string | null;
+  candidate_table_label: string | null;
+}
+
+export interface TableOccupancyDelta {
+  table_id: string;
+  label: string;
+  capacity: number;
+  baseline_count: number;
+  candidate_count: number;
+  delta: number;
+}
+
+export interface PlanComparisonResponse {
+  baseline_plan_id: string | null;
+  candidate_plan_id: string;
+  changed_count: number;
+  unchanged_count: number;
+  newly_assigned_count: number;
+  removed_or_unconfirmed_count: number;
+  unassigned_confirmed_count: number;
+  baseline_group_cohesion_pct: number | null;
+  candidate_group_cohesion_pct: number;
+  group_cohesion_delta_pct: number | null;
+  changed_guests: GuestAssignmentDiffItem[];
+  newly_assigned_guests: GuestAssignmentDiffItem[];
+  removed_or_unconfirmed_guests: GuestAssignmentDiffItem[];
+  unassigned_confirmed_guests: GuestAssignmentDiffItem[];
+  table_occupancy_deltas: TableOccupancyDelta[];
 }

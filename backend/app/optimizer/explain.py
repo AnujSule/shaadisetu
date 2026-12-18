@@ -256,6 +256,8 @@ def build_assignment_explanations(
     locked_assignments: dict[str, str],
     previous_assignments: dict[str, str],
     weights: Optional[OptimizerWeights] = None,
+    manual_guest_ids: Optional[set[str]] = None,
+    changed_from_overrides: Optional[dict[str, Optional[str]]] = None,
 ) -> tuple[list[SeatAssignment], int, SoftMetricsBreakdown]:
     """Build per-guest SeatAssignment records with verified reasons and penalties.
 
@@ -286,11 +288,24 @@ def build_assignment_explanations(
         seat_counters[tid] += 1
 
         is_locked = guest.guest_id in locked_assignments
+        is_manual = bool(manual_guest_ids and guest.guest_id in manual_guest_ids)
         prev_tid = previous_assignments.get(guest.guest_id)
-        changed_from: Optional[str] = None
+        changed_from: Optional[str] = (
+            changed_from_overrides.get(guest.guest_id)
+            if changed_from_overrides and guest.guest_id in changed_from_overrides
+            else None
+        )
 
         reasons: list[str] = []
         penalties: list[str] = []
+
+        if is_manual:
+            if changed_from and changed_from in table_by_id and changed_from != tid:
+                reasons.append(
+                    f"Manually reassigned from {table_by_id[changed_from].label} to {table.label}."
+                )
+            else:
+                reasons.append(f"Manually assigned to {table.label}.")
 
         if is_locked:
             reasons.append(f"Pinned to {table.label} by locked seating constraint.")
@@ -358,6 +373,7 @@ def build_assignment_explanations(
                 table_id=tid,
                 seat_index=seat_index,
                 is_locked=is_locked,
+                is_manual=is_manual,
                 changed_from_table_id=changed_from,
                 reasons=reasons,
                 soft_penalties=penalties,

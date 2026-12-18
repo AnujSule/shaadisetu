@@ -1,18 +1,22 @@
-"""Seating optimization and plan retrieval endpoints."""
+"""Seating optimization, activation, manual reassignment, locking, and comparison endpoints."""
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 
 from app.api.v1.deps import get_optimization_service
 from app.config import Settings, get_settings
 from app.models.api import (
+    ActivatePlanResponse,
+    LockAssignmentRequest,
+    MoveGuestRequest,
     OptimizePlanRequest,
     OptimizePlanResponse,
+    PlanComparisonResponse,
     PlanDetailResponse,
     PlanListResponse,
 )
-from app.models.domain import EntityId
+from app.models.domain import EntityId, SeatAssignment
 from app.services.optimization_service import OptimizationService
 
 router = APIRouter(prefix="/events/{event_id}", tags=["optimize"])
@@ -21,7 +25,7 @@ router = APIRouter(prefix="/events/{event_id}", tags=["optimize"])
 @router.post("/optimize", response_model=OptimizePlanResponse)
 def optimize_seating_plan(
     event_id: EntityId,
-    payload: OptimizePlanRequest = OptimizePlanRequest(),
+    payload: OptimizePlanRequest = Body(default_factory=OptimizePlanRequest),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> OptimizePlanResponse:
     """Generate a constraint-validated seating plan using OR-Tools CP-SAT."""
@@ -53,3 +57,50 @@ def get_seating_plan_detail(
 ) -> PlanDetailResponse:
     """Retrieve a persisted seating plan with all individual SeatAssignment records."""
     return service.get_plan_detail(event_id, plan_id)
+
+
+@router.post("/plans/{plan_id}/activate", response_model=ActivatePlanResponse)
+def activate_seating_plan(
+    event_id: EntityId,
+    plan_id: EntityId,
+    service: OptimizationService = Depends(get_optimization_service),
+) -> ActivatePlanResponse:
+    """Explicitly promote a validated candidate seating plan to active_plan_id."""
+    return service.activate_plan(event_id, plan_id)
+
+
+@router.patch("/plans/{plan_id}/move", response_model=PlanDetailResponse)
+def move_guest_in_plan(
+    event_id: EntityId,
+    plan_id: EntityId,
+    payload: MoveGuestRequest,
+    service: OptimizationService = Depends(get_optimization_service),
+) -> PlanDetailResponse:
+    """Manually move a confirmed guest to another table with full backend validation."""
+    return service.move_guest(event_id, plan_id, payload)
+
+
+@router.patch(
+    "/plans/{plan_id}/assignments/{guest_id}/lock",
+    response_model=SeatAssignment,
+)
+def lock_or_unlock_assignment(
+    event_id: EntityId,
+    plan_id: EntityId,
+    guest_id: EntityId,
+    payload: LockAssignmentRequest,
+    service: OptimizationService = Depends(get_optimization_service),
+) -> SeatAssignment:
+    """Persistently lock or unlock a guest's seat assignment within a plan."""
+    return service.set_assignment_lock(event_id, plan_id, guest_id, payload)
+
+
+@router.get("/plans/{plan_id}/compare", response_model=PlanComparisonResponse)
+def compare_seating_plans(
+    event_id: EntityId,
+    plan_id: EntityId,
+    baseline_plan_id: Optional[EntityId] = Query(default=None),
+    service: OptimizationService = Depends(get_optimization_service),
+) -> PlanComparisonResponse:
+    """Compare a candidate plan against a baseline plan on the backend."""
+    return service.compare_plans(event_id, plan_id, baseline_plan_id=baseline_plan_id)

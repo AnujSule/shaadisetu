@@ -19,6 +19,7 @@ import { EventModal } from "./components/EventModal";
 import { GuestModal } from "./components/GuestModal";
 import { GuestsPanel } from "./components/GuestsPanel";
 import { OverviewCards } from "./components/OverviewCards";
+import { SeatingPlanTab } from "./components/seating/SeatingPlanTab";
 import { VenueTablesPanel } from "./components/VenueTablesPanel";
 import type {
   ConflictCreateInput,
@@ -32,7 +33,7 @@ import type {
   TableUpsertInput,
 } from "./types/domain";
 
-type WorkspaceTab = "guests" | "tables" | "conflicts";
+type WorkspaceTab = "guests" | "tables" | "conflicts" | "seating";
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -348,6 +349,18 @@ export function App() {
                 >
                   Conflicts ({workspace.summary.conflict_count})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("seating")}
+                  className={`border-b-2 pb-3 text-sm font-semibold transition-colors ${
+                    activeTab === "seating"
+                      ? "border-[#6D1D3A] text-[#6D1D3A]"
+                      : "border-transparent text-[#6B544F] hover:text-[#2B1D1B]"
+                  }`}
+                >
+                  Seating Plan
+                  {workspace.event.active_plan_id ? " · Active" : ""}
+                </button>
               </nav>
             </div>
 
@@ -377,6 +390,13 @@ export function App() {
                 conflicts={workspace.conflicts}
                 onAddConflict={handleAddConflict}
                 onDeleteConflict={handleDeleteConflict}
+              />
+            )}
+
+            {activeTab === "seating" && (
+              <SeatingPlanTab
+                workspace={workspace}
+                onWorkspaceUpdated={refreshActiveWorkspace}
               />
             )}
           </>

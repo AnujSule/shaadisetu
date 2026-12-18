@@ -15,6 +15,7 @@ const PAGE_SIZE = 25;
 
 const RSVP_BADGE: Record<RsvpStatus, string> = {
   confirmed: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  pending: "bg-sky-50 text-sky-800 border-sky-200",
   late_rsvp: "bg-amber-50 text-amber-800 border-amber-200",
   declined: "bg-stone-100 text-stone-600 border-stone-200",
 };
@@ -301,7 +302,9 @@ export function GuestsPanel({
                         ? "Late RSVP"
                         : guest.rsvp_status === "confirmed"
                           ? "Confirmed"
-                          : "Declined"}
+                          : guest.rsvp_status === "pending"
+                            ? "Pending"
+                            : "Declined"}
                     </span>
                   </td>
                   <td className="px-4 py-3">
