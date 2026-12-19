@@ -1,6 +1,7 @@
 """Deterministic 400-guest Indian wedding dataset generator and idempotent seeder."""
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import random
 from typing import Optional
 import uuid
@@ -8,7 +9,10 @@ import uuid
 from app.db.base import EventRepository
 from app.models.api import SeedDemoResponse
 from app.models.domain import (
+    AuditLogEntry,
     Event,
+    EventMember,
+    EventRole,
     FixtureKind,
     Guest,
     GuestConflict,
@@ -16,10 +20,12 @@ from app.models.domain import (
     Side,
     TablePurpose,
     TableShape,
+    User,
     VenueFixture,
     VenueTable,
     VenueZone,
 )
+from app.services.auth_service import format_actor
 from app.services.exceptions import NotFoundError
 
 DEMO_NAMESPACE = uuid.UUID("7f3d5c20-8a11-4d4a-9b2a-1e9c4f202612")
@@ -32,9 +38,12 @@ DEMO_GRID_SIZE = 10.0
 _WALL = 12.0
 
 
-def get_demo_event_id(seed: int = DEFAULT_DEMO_SEED) -> str:
-    """Return the deterministic UUID for the demo wedding event."""
-    return str(uuid.uuid5(DEMO_NAMESPACE, f"demo-event:{seed}"))
+def get_demo_event_id(
+    seed: int = DEFAULT_DEMO_SEED, *, owner_id: Optional[str] = None
+) -> str:
+    """Return the deterministic UUID for the demo wedding event (optionally per owner)."""
+    scope = f"demo-event:{seed}" if not owner_id else f"demo-event:{seed}:owner:{owner_id}"
+    return str(uuid.uuid5(DEMO_NAMESPACE, scope))
 
 
 def _det_uuid(scope: str) -> str:
@@ -668,72 +677,106 @@ def seed_demo_wedding(
     *,
     seed: int = DEFAULT_DEMO_SEED,
     event_id: Optional[str] = None,
+    owner_user: Optional[User] = None,
 ) -> SeedDemoResponse:
     """Idempotently seed the 400-guest demo wedding without creating duplicates.
 
-    - If ``event_id`` is omitted, uses the deterministic demo event UUID for ``seed``.
-      Repeated calls return the existing demo event without duplicating guests/events.
+    - If ``event_id`` is omitted, uses the deterministic demo event UUID for ``seed``
+      (scoped to ``owner_user.user_id`` when authenticated so each organizer receives
+      their own isolated demo event).
     - If ``event_id`` is provided, seeds that existing event deterministically in place
       (replacing its tables, guests, and conflicts with deterministic IDs).
     """
     zones = build_demo_zones()
     fixtures = build_demo_fixtures()
+    actor_label, actor_id = format_actor(owner_user)
 
-    if event_id is None:
-        target_event_id = get_demo_event_id(seed=seed)
-        existing_event = repo.get_event(target_event_id)
-        if existing_event is not None:
-            workspace = repo.get_event_workspace(target_event_id)
-            assert workspace is not None
-            return SeedDemoResponse(
-                event_id=target_event_id,
-                created=False,
-                seed=seed,
-                tables_count=len(workspace.tables),
-                guests_count=len(workspace.guests),
-                conflicts_count=len(workspace.conflicts),
-                event=workspace.event,
-            )
+    with repo.transaction():
+        if event_id is None:
+            owner_scope = owner_user.user_id if owner_user is not None else None
+            target_event_id = get_demo_event_id(seed=seed, owner_id=owner_scope)
+            existing_event = repo.get_event(target_event_id, for_update=True)
+            if existing_event is not None:
+                workspace = repo.get_event_workspace(target_event_id)
+                assert workspace is not None
+                return SeedDemoResponse(
+                    event_id=target_event_id,
+                    created=False,
+                    seed=seed,
+                    tables_count=len(workspace.tables),
+                    guests_count=len(workspace.guests),
+                    conflicts_count=len(workspace.conflicts),
+                    event=workspace.event,
+                )
 
-        event = repo.create_event(
-            Event(
-                event_id=target_event_id,
-                name="Ananya & Rohan — Royal Jaipur Wedding",
-                date="2026-12-20",
-                venue_name="Rambagh Palace Courtyard & Mandap Hall",
-                status="planning",
-                zones=zones,
-                fixtures=fixtures,
-                venue_width=DEMO_VENUE_WIDTH,
-                venue_height=DEMO_VENUE_HEIGHT,
-                grid_size=DEMO_GRID_SIZE,
-            )
-        )
-        created = True
-    else:
-        existing_event = repo.get_event(event_id)
-        if existing_event is None:
-            raise NotFoundError(f"Event '{event_id}' not found")
-        if not existing_event.zones:
-            existing_event = repo.update_event(
-                existing_event.model_copy(
-                    update={
-                        "zones": zones,
-                        "fixtures": fixtures,
-                        "venue_width": DEMO_VENUE_WIDTH,
-                        "venue_height": DEMO_VENUE_HEIGHT,
-                        "grid_size": DEMO_GRID_SIZE,
-                    }
+            event = repo.create_event(
+                Event(
+                    event_id=target_event_id,
+                    name="Ananya & Rohan — Royal Jaipur Wedding",
+                    date="2026-12-20",
+                    venue_name="Rambagh Palace Courtyard & Mandap Hall",
+                    status="planning",
+                    owner_user_id=owner_scope,
+                    zones=zones,
+                    fixtures=fixtures,
+                    venue_width=DEMO_VENUE_WIDTH,
+                    venue_height=DEMO_VENUE_HEIGHT,
+                    grid_size=DEMO_GRID_SIZE,
                 )
             )
-        target_event_id = event_id
-        event = existing_event
-        created = False
+            if owner_user is not None:
+                repo.upsert_event_member(
+                    EventMember(
+                        event_id=event.event_id,
+                        user_id=owner_user.user_id,
+                        role=EventRole.OWNER,
+                    )
+                )
+            created = True
+        else:
+            existing_event = repo.get_event(event_id, for_update=True)
+            if existing_event is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
+            if not existing_event.zones:
+                existing_event = repo.update_event(
+                    existing_event.model_copy(
+                        update={
+                            "zones": zones,
+                            "fixtures": fixtures,
+                            "venue_width": DEMO_VENUE_WIDTH,
+                            "venue_height": DEMO_VENUE_HEIGHT,
+                            "grid_size": DEMO_GRID_SIZE,
+                            "version": existing_event.version + 1,
+                            "updated_at": datetime.now(timezone.utc),
+                        }
+                    )
+                )
+            target_event_id = event_id
+            event = existing_event
+            created = False
 
-    tables, guests, conflicts = generate_demo_dataset(target_event_id, seed=seed)
-    repo.put_tables(target_event_id, tables, replace=True)
-    repo.replace_guests(target_event_id, guests)
-    repo.replace_conflicts(target_event_id, conflicts)
+        tables, guests, conflicts = generate_demo_dataset(target_event_id, seed=seed)
+        repo.put_tables(target_event_id, tables, replace=True)
+        repo.replace_guests(target_event_id, guests)
+        repo.replace_conflicts(target_event_id, conflicts)
+        repo.record_audit_log(
+            AuditLogEntry(
+                event_id=target_event_id,
+                entity_type="event",
+                entity_id=target_event_id,
+                action="demo.seeded",
+                actor=actor_label,
+                actor_user_id=actor_id,
+                summary=f"Seeded demo wedding dataset (seed={seed}: {len(tables)} tables, {len(guests)} guests, {len(conflicts)} conflicts)",
+                details={
+                    "seed": seed,
+                    "created": created,
+                    "tables_count": len(tables),
+                    "guests_count": len(guests),
+                    "conflicts_count": len(conflicts),
+                },
+            )
+        )
 
     return SeedDemoResponse(
         event_id=target_event_id,

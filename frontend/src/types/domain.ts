@@ -65,19 +65,99 @@ export interface VenueFixture {
   notes: string | null;
 }
 
+export type EventRole = "owner" | "admin" | "planner" | "viewer";
+
+export type InvitationStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface User {
+  user_id: string;
+  email: string;
+  display_name: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthSessionResponse {
+  user: User;
+  token: string;
+  expires_at: string;
+}
+
+export interface EventMember {
+  event_id: string;
+  user_id: string;
+  role: EventRole;
+  email: string | null;
+  display_name: string | null;
+  invited_by_user_id: string | null;
+  joined_at: string;
+}
+
+export interface EventInvitation {
+  invitation_id: string;
+  event_id: string;
+  event_name: string | null;
+  email: string;
+  role: EventRole;
+  invited_by_user_id: string;
+  invited_by_name: string | null;
+  status: InvitationStatus;
+  expires_at: string;
+  created_at: string;
+  accepted_by_user_id: string | null;
+  accepted_at: string | null;
+}
+
+export interface AuthMeResponse {
+  user: User;
+  auth_enabled: boolean;
+  pending_invitations: EventInvitation[];
+}
+
+export interface InviteCreateResponse {
+  invitation: EventInvitation;
+  invite_token: string;
+}
+
+export interface AuditLogEntry {
+  audit_id: string;
+  event_id: string;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  actor: string;
+  actor_user_id: string | null;
+  summary: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface CollaborationEventMessage {
+  type: string;
+  event_id: string;
+  actor: string;
+  actor_user_id: string | null;
+  details: Record<string, unknown>;
+  timestamp: string;
+}
+
 export interface Event {
   event_id: string;
   name: string;
   date: string;
   venue_name: string;
   status: string;
+  owner_user_id?: string | null;
   active_plan_id: string | null;
   zones: VenueZone[];
   fixtures: VenueFixture[];
   venue_width: number;
   venue_height: number;
   grid_size: number;
+  version?: number;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface VenueTable {
@@ -223,12 +303,17 @@ export interface EventWorkspace {
   summary: EventSummaryStats;
   active_plan: SeatingPlan | null;
   active_assignments: SeatAssignment[];
+  my_role?: EventRole | null;
 }
 
 export interface PaginatedResponse<T> {
   items: T[];
   next_cursor: string | null;
   limit: number;
+}
+
+export interface EventListResponse extends PaginatedResponse<Event> {
+  event_roles?: Record<string, EventRole>;
 }
 
 export interface SeedDemoResponse {
@@ -247,6 +332,9 @@ export interface HealthResponse {
   version: string;
   environment: string;
   storage_backend: string;
+  database_ready?: boolean;
+  alembic_revision?: string | null;
+  auth_enabled?: boolean;
   python_version: string;
   timestamp: string;
 }
@@ -268,6 +356,7 @@ export interface EventUpdateInput {
   venue_width?: number;
   venue_height?: number;
   grid_size?: number;
+  expected_version?: number;
 }
 
 export interface GuestCreateInput {
@@ -373,6 +462,7 @@ export interface MoveGuestRequest {
   guest_id: string;
   target_table_id: string;
   lock_after_move?: boolean | null;
+  expected_revision?: number;
 }
 
 export interface GuestAssignmentDiffItem {
@@ -434,6 +524,7 @@ export interface VenueLayout {
   fixtures: VenueFixture[];
   tables: VenueTable[];
   issues: LayoutIssue[];
+  event_version?: number;
 }
 
 export interface LayoutTableGeometryInput {
@@ -456,6 +547,7 @@ export interface VenueLayoutPutRequest {
   fixtures?: VenueFixture[];
   tables?: LayoutTableGeometryInput[];
   enforce_validation?: boolean;
+  expected_version?: number;
 }
 
 export interface VenueLayoutValidateRequest {
@@ -493,6 +585,7 @@ export interface AssignSeatRequest {
   target_seat_index?: number | null;
   on_occupied?: "swap" | "reject";
   lock_after_move?: boolean | null;
+  expected_revision?: number;
 }
 
 export interface TableDeleteResponse {

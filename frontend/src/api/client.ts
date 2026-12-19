@@ -1,9 +1,16 @@
 import type {
   ActivatePlanResponse,
   AssignSeatRequest,
+  AuditLogEntry,
+  AuthMeResponse,
+  AuthSessionResponse,
   ConflictCreateInput,
   Event,
   EventCreateInput,
+  EventInvitation,
+  EventListResponse,
+  EventMember,
+  EventRole,
   EventUpdateInput,
   EventWorkspace,
   Guest,
@@ -12,6 +19,7 @@ import type {
   GuestQueryParams,
   GuestUpdateInput,
   HealthResponse,
+  InviteCreateResponse,
   LayoutValidationResponse,
   MoveGuestRequest,
   OptimizePlanRequest,
@@ -72,6 +80,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   const url = `${API_BASE_URL}${path}`;
   const response = await fetch(url, {
     ...init,
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
@@ -94,12 +103,12 @@ export function getHealth(): Promise<HealthResponse> {
   return apiFetch<HealthResponse>("/api/v1/health");
 }
 
-export function listEvents(limit = 50, cursor?: string | null): Promise<PaginatedResponse<Event>> {
+export function listEvents(limit = 50, cursor?: string | null): Promise<EventListResponse> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) {
     params.set("cursor", cursor);
   }
-  return apiFetch<PaginatedResponse<Event>>(`/api/v1/events?${params.toString()}`);
+  return apiFetch<EventListResponse>(`/api/v1/events?${params.toString()}`);
 }
 
 export function createEvent(payload: EventCreateInput): Promise<Event> {
@@ -271,13 +280,18 @@ export function setAssignmentLock(
   eventId: string,
   planId: string,
   guestId: string,
-  isLocked: boolean
+  isLocked: boolean,
+  expectedRevision?: number
 ): Promise<SeatAssignment> {
+  const body: { is_locked: boolean; expected_revision?: number } = { is_locked: isLocked };
+  if (expectedRevision !== undefined) {
+    body.expected_revision = expectedRevision;
+  }
   return apiFetch<SeatAssignment>(
     `/api/v1/events/${eventId}/plans/${planId}/assignments/${guestId}/lock`,
     {
       method: "PATCH",
-      body: JSON.stringify({ is_locked: isLocked }),
+      body: JSON.stringify(body),
     }
   );
 }
@@ -382,4 +396,118 @@ export function assignSeat(
     `/api/v1/events/${eventId}/plans/${planId}/seat`,
     { method: "PATCH", body: JSON.stringify(payload) }
   );
+}
+
+// --- Phase 6: authentication, RBAC, invitations, collaboration & audit ---
+
+export function registerAccount(payload: {
+  email: string;
+  display_name: string;
+  password: string;
+}): Promise<AuthSessionResponse> {
+  return apiFetch<AuthSessionResponse>("/api/v1/auth/register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function loginAccount(payload: {
+  email: string;
+  password: string;
+}): Promise<AuthSessionResponse> {
+  return apiFetch<AuthSessionResponse>("/api/v1/auth/login", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function logoutAccount(): Promise<void> {
+  return apiFetch<void>("/api/v1/auth/logout", { method: "POST" });
+}
+
+export function getMe(): Promise<AuthMeResponse> {
+  return apiFetch<AuthMeResponse>("/api/v1/auth/me");
+}
+
+export function acceptInvitation(token: string): Promise<EventMember> {
+  return apiFetch<EventMember>("/api/v1/auth/invitations/accept", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function listEventMembers(eventId: string): Promise<{ items: EventMember[] }> {
+  return apiFetch<{ items: EventMember[] }>(`/api/v1/events/${eventId}/members`);
+}
+
+export function listEventInvitations(
+  eventId: string
+): Promise<{ items: EventInvitation[] }> {
+  return apiFetch<{ items: EventInvitation[] }>(`/api/v1/events/${eventId}/invitations`);
+}
+
+export function createEventInvitation(
+  eventId: string,
+  email: string,
+  role: EventRole
+): Promise<InviteCreateResponse> {
+  return apiFetch<InviteCreateResponse>(`/api/v1/events/${eventId}/invitations`, {
+    method: "POST",
+    body: JSON.stringify({ email, role }),
+  });
+}
+
+export function revokeEventInvitation(
+  eventId: string,
+  invitationId: string
+): Promise<EventInvitation> {
+  return apiFetch<EventInvitation>(
+    `/api/v1/events/${eventId}/invitations/${invitationId}`,
+    { method: "DELETE" }
+  );
+}
+
+export function updateEventMemberRole(
+  eventId: string,
+  userId: string,
+  role: EventRole
+): Promise<EventMember> {
+  return apiFetch<EventMember>(`/api/v1/events/${eventId}/members/${userId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ role }),
+  });
+}
+
+export function removeEventMember(eventId: string, userId: string): Promise<void> {
+  return apiFetch<void>(`/api/v1/events/${eventId}/members/${userId}`, {
+    method: "DELETE",
+  });
+}
+
+export function transferEventOwnership(
+  eventId: string,
+  newOwnerUserId: string
+): Promise<Event> {
+  return apiFetch<Event>(`/api/v1/events/${eventId}/transfer-ownership`, {
+    method: "POST",
+    body: JSON.stringify({ new_owner_user_id: newOwnerUserId }),
+  });
+}
+
+export function listAuditLogs(
+  eventId: string,
+  options?: { limit?: number; cursor?: string | null; entityType?: string; action?: string }
+): Promise<PaginatedResponse<AuditLogEntry>> {
+  const params = new URLSearchParams({ limit: String(options?.limit ?? 50) });
+  if (options?.cursor) params.set("cursor", options.cursor);
+  if (options?.entityType) params.set("entity_type", options.entityType);
+  if (options?.action) params.set("action", options.action);
+  return apiFetch<PaginatedResponse<AuditLogEntry>>(
+    `/api/v1/events/${eventId}/audit-logs?${params.toString()}`
+  );
+}
+
+export function buildEventWebSocketUrl(eventId: string): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/api/v1/events/${eventId}/ws`;
 }

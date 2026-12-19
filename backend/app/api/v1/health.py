@@ -1,4 +1,4 @@
-"""Health endpoint for verifying service status and configuration."""
+"""Health endpoint for verifying service status, database readiness, and configuration."""
 
 import platform
 
@@ -16,13 +16,20 @@ def health_check(
     settings: Settings = Depends(get_settings),
     repo: EventRepository = Depends(get_repository),
 ) -> HealthResponse:
-    """Verify API availability, active storage backend, and runtime Python version."""
-    storage_name = "memory" if repo.__class__.__name__ == "InMemoryRepository" else settings.storage_backend
+    """Verify API availability, active storage backend, DB readiness, and auth mode."""
+    storage_name = (
+        "memory"
+        if repo.__class__.__name__ == "InMemoryRepository"
+        else settings.storage_backend
+    )
     return HealthResponse(
         status="ok",
         service=settings.app_name,
         version=settings.app_version,
         environment=settings.environment,
         storage_backend=storage_name,
+        database_ready=repo.ping(),
+        alembic_revision=repo.alembic_revision(),
+        auth_enabled=settings.auth_enabled,
         python_version=platform.python_version(),
     )

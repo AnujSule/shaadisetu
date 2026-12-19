@@ -1,11 +1,16 @@
-"""Tests for InMemoryRepository CRUD, individual SeatAssignment records, and pagination."""
+"""Contract tests executed against both InMemoryRepository and SQLAlchemyRepository."""
 
+from collections.abc import Generator
+from pathlib import Path
 import uuid
 
 import pytest
 
+from app.db.base import EventRepository
 from app.db.memory import InMemoryRepository
+from app.db.sqlalchemy_repo import SQLAlchemyRepository
 from app.models.domain import (
+    AuditLogEntry,
     Event,
     Guest,
     GuestConflict,
@@ -29,8 +34,20 @@ def _make_event(event_id: str) -> Event:
     )
 
 
-def test_event_crud_and_pagination() -> None:
-    repo = InMemoryRepository()
+@pytest.fixture(params=["memory", "sqlite"])
+def repo(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[EventRepository, None, None]:
+    if request.param == "memory":
+        instance: EventRepository = InMemoryRepository()
+    else:
+        db_path = tmp_path / "contract.db"
+        instance = SQLAlchemyRepository.from_url(f"sqlite:///{db_path}", auto_migrate=True)
+    try:
+        yield instance
+    finally:
+        instance.dispose()
+
+
+def test_event_crud_and_pagination(repo: EventRepository) -> None:
     ids = [_uid(f"ev{i}") for i in range(5)]
     for eid in ids:
         repo.create_event(_make_event(eid))
@@ -52,14 +69,12 @@ def test_event_crud_and_pagination() -> None:
     assert set(collected_ids) == set(ids)
 
 
-def test_invalid_cursor_raises_value_error() -> None:
-    repo = InMemoryRepository()
+def test_invalid_cursor_raises_value_error(repo: EventRepository) -> None:
     with pytest.raises(ValueError):
         repo.list_events(limit=10, cursor="not-a-valid-cursor")
 
 
-def test_individual_seat_assignments_and_workspace_aggregation() -> None:
-    repo = InMemoryRepository()
+def test_individual_seat_assignments_and_workspace_aggregation(repo: EventRepository) -> None:
     ev1 = _uid("ev1")
     t1 = _uid("t1")
     t2 = _uid("t2")
@@ -143,7 +158,35 @@ def test_individual_seat_assignments_and_workspace_aggregation() -> None:
     assert g2_assign is not None
     g2_assign.is_locked = True
     repo.upsert_assignment(g2_assign)
-    assert repo.get_assignment(ev1, p1, g_ids[2]).is_locked is True
+    updated_g2 = repo.get_assignment(ev1, p1, g_ids[2])
+    assert updated_g2 is not None
+    assert updated_g2.is_locked is True
+
+    # Audit log pagination and filtering
+    repo.record_audit_log(
+        AuditLogEntry(
+            event_id=ev1,
+            entity_type="event",
+            entity_id=ev1,
+            action="event.created",
+            summary="Created event",
+        )
+    )
+    repo.record_audit_log(
+        AuditLogEntry(
+            event_id=ev1,
+            entity_type="plan",
+            entity_id=p1,
+            action="plan.activated",
+            summary="Activated plan",
+        )
+    )
+    all_logs = repo.list_audit_logs(ev1, limit=1)
+    assert len(all_logs.items) == 1
+    assert all_logs.next_cursor is not None
+    plan_logs = repo.list_audit_logs(ev1, entity_type="plan")
+    assert len(plan_logs.items) == 1
+    assert plan_logs.items[0].action == "plan.activated"
 
     workspace = repo.get_event_workspace(ev1)
     assert workspace is not None

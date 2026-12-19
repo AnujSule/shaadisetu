@@ -4,7 +4,11 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, Query
 
-from app.api.v1.deps import get_optimization_service
+from app.api.v1.deps import (
+    get_optimization_service,
+    require_event_planner,
+    require_event_viewer,
+)
 from app.config import Settings, get_settings
 from app.models.api import (
     ActivatePlanResponse,
@@ -17,7 +21,7 @@ from app.models.api import (
     PlanDetailResponse,
     PlanListResponse,
 )
-from app.models.domain import EntityId, SeatAssignment
+from app.models.domain import EntityId, EventRole, SeatAssignment
 from app.services.optimization_service import OptimizationService
 
 router = APIRouter(prefix="/events/{event_id}", tags=["optimize"])
@@ -27,9 +31,10 @@ router = APIRouter(prefix="/events/{event_id}", tags=["optimize"])
 def optimize_seating_plan(
     event_id: EntityId,
     payload: OptimizePlanRequest = Body(default_factory=OptimizePlanRequest),
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> OptimizePlanResponse:
-    """Generate a constraint-validated seating plan using OR-Tools CP-SAT."""
+    """Generate a constraint-validated seating plan using OR-Tools CP-SAT (planner+)."""
     return service.generate_plan(event_id, payload)
 
 
@@ -39,9 +44,10 @@ def list_seating_plans(
     limit: Optional[int] = Query(default=None, ge=1, le=500),
     cursor: Optional[str] = Query(default=None),
     settings: Settings = Depends(get_settings),
+    _role: Optional[EventRole] = Depends(require_event_viewer),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> PlanListResponse:
-    """List persisted seating plans for an event."""
+    """List persisted seating plans for an event (viewer+)."""
     page = service.list_plans(
         event_id,
         limit=limit or settings.default_page_limit,
@@ -54,9 +60,10 @@ def list_seating_plans(
 def get_seating_plan_detail(
     event_id: EntityId,
     plan_id: EntityId,
+    _role: Optional[EventRole] = Depends(require_event_viewer),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> PlanDetailResponse:
-    """Retrieve a persisted seating plan with all individual SeatAssignment records."""
+    """Retrieve a persisted seating plan with all individual SeatAssignment records (viewer+)."""
     return service.get_plan_detail(event_id, plan_id)
 
 
@@ -64,9 +71,10 @@ def get_seating_plan_detail(
 def activate_seating_plan(
     event_id: EntityId,
     plan_id: EntityId,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> ActivatePlanResponse:
-    """Explicitly promote a validated candidate seating plan to active_plan_id."""
+    """Explicitly promote a validated candidate seating plan to active_plan_id (planner+)."""
     return service.activate_plan(event_id, plan_id)
 
 
@@ -75,9 +83,10 @@ def move_guest_in_plan(
     event_id: EntityId,
     plan_id: EntityId,
     payload: MoveGuestRequest,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> PlanDetailResponse:
-    """Manually move a confirmed guest to another table with full backend validation."""
+    """Manually move a confirmed guest to another table (planner+)."""
     return service.move_guest(event_id, plan_id, payload)
 
 
@@ -86,9 +95,10 @@ def assign_guest_seat(
     event_id: EntityId,
     plan_id: EntityId,
     payload: AssignSeatRequest,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> PlanDetailResponse:
-    """Chair-level drag-and-drop assignment, swap, or unseat from the venue canvas."""
+    """Chair-level drag-and-drop assignment, swap, or unseat (planner+)."""
     return service.assign_seat(event_id, plan_id, payload)
 
 
@@ -101,9 +111,10 @@ def lock_or_unlock_assignment(
     plan_id: EntityId,
     guest_id: EntityId,
     payload: LockAssignmentRequest,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> SeatAssignment:
-    """Persistently lock or unlock a guest's seat assignment within a plan."""
+    """Persistently lock or unlock a guest's seat assignment within a plan (planner+)."""
     return service.set_assignment_lock(event_id, plan_id, guest_id, payload)
 
 
@@ -112,7 +123,8 @@ def compare_seating_plans(
     event_id: EntityId,
     plan_id: EntityId,
     baseline_plan_id: Optional[EntityId] = Query(default=None),
+    _role: Optional[EventRole] = Depends(require_event_viewer),
     service: OptimizationService = Depends(get_optimization_service),
 ) -> PlanComparisonResponse:
-    """Compare a candidate plan against a baseline plan on the backend."""
+    """Compare a candidate plan against a baseline plan on the backend (viewer+)."""
     return service.compare_plans(event_id, plan_id, baseline_plan_id=baseline_plan_id)

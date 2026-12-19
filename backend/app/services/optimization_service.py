@@ -19,6 +19,7 @@ from app.models.api import (
     TableOccupancyDelta,
 )
 from app.models.domain import (
+    AuditLogEntry,
     OptimizerWeights,
     PageResult,
     PlanStatus,
@@ -26,6 +27,7 @@ from app.models.domain import (
     RsvpStatus,
     SeatAssignment,
     SeatingPlan,
+    User,
 )
 from app.optimizer import OptimizationInput, SeatingOptimizer, SolverConfig
 from app.optimizer.diagnostics import validate_solution
@@ -35,7 +37,14 @@ from app.optimizer.explain import (
     compute_soft_metrics,
     recompute_objective_score,
 )
-from app.services.exceptions import ConflictError, DomainValidationError, NotFoundError
+from app.services.auth_service import format_actor
+from app.services.exceptions import (
+    ConcurrencyConflictError,
+    ConflictError,
+    DomainValidationError,
+    NotFoundError,
+)
+from app.services.realtime import broadcaster
 
 
 class OptimizationService:
@@ -45,9 +54,51 @@ class OptimizationService:
         self,
         repo: EventRepository,
         optimizer: Optional[SeatingOptimizer] = None,
+        *,
+        actor: Optional[User] = None,
     ) -> None:
         self._repo = repo
         self._optimizer = optimizer or SeatingOptimizer()
+        self._actor = actor
+
+    def _audit(
+        self,
+        *,
+        event_id: str,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+        summary: str,
+        details: Optional[dict[str, object]] = None,
+    ) -> None:
+        actor_label, actor_id = format_actor(self._actor)
+        self._repo.record_audit_log(
+            AuditLogEntry(
+                event_id=event_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action=action,
+                actor=actor_label,
+                actor_user_id=actor_id,
+                summary=summary,
+                details=details or {},
+            )
+        )
+
+    def _notify(
+        self,
+        event_id: str,
+        change_type: str,
+        details: Optional[dict[str, object]] = None,
+    ) -> None:
+        actor_label, actor_id = format_actor(self._actor)
+        broadcaster.publish_sync(
+            event_id,
+            change_type=change_type,
+            actor=actor_label,
+            actor_user_id=actor_id,
+            details=details,
+        )
 
     def generate_plan(
         self, event_id: str, request: OptimizePlanRequest
@@ -157,12 +208,9 @@ class OptimizationService:
         persisted = False
         saved_plan: Optional[SeatingPlan] = None
 
-        # Never persist INFEASIBLE, UNKNOWN, or MODEL_INVALID plans
+        # Never persist INFEASIBLE, UNKNOWN, or MODEL_INVALID plans.
+        # CP-SAT solved outside the write transaction; now persist atomically.
         if request.persist and output.status in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
-            existing_plans = self._collect_all(
-                lambda c: self._repo.list_plans(event_id, limit=500, cursor=c)
-            )
-            next_version = max((p.version for p in existing_plans), default=0) + 1
             baseline_plan_id = workspace.event.active_plan_id
             baseline_revision: Optional[int] = None
             if baseline_plan_id is not None:
@@ -170,47 +218,115 @@ class OptimizationService:
                 if active_baseline is not None:
                     baseline_revision = active_baseline.revision
 
-            plan_obj = SeatingPlan(
-                plan_id=plan_id,
-                event_id=event_id,
-                version=next_version,
-                revision=1,
-                baseline_plan_id=baseline_plan_id,
-                baseline_revision=baseline_revision,
-                trigger=request.trigger,
-                status=output.status,
-                objective_score=output.objective_score,
-                satisfaction_pct=output.satisfaction_pct,
-                churn_count=output.summary.churn_count,
-                assignment_count=len(output.assignments),
-                metrics={
-                    "execution_time_ms": output.summary.execution_time_ms,
-                    "occupancy_pct": output.summary.occupancy_pct,
-                    "tables_used": float(output.summary.tables_used),
-                    "num_variables": float(output.summary.num_variables),
-                    "num_constraints": float(output.summary.num_constraints),
-                    "optimality_proven": 1.0 if output.summary.optimality_proven else 0.0,
-                    "group_cohesion_pct": output.summary.group_cohesion_pct,
-                    "group_split_count": float(output.summary.group_split_count),
-                    "elderly_comfort_pct": output.summary.elderly_comfort_pct,
-                    "stability_pct": output.summary.stability_pct,
-                    "recomputed_objective_score": (
-                        output.summary.recomputed_objective_score
-                        if output.summary.recomputed_objective_score is not None
-                        else 0.0
-                    ),
-                },
-                diagnostics=output.diagnostics,
-            )
-            saved_plan = self._repo.save_plan_and_assignments(
-                plan_obj, output.assignments
-            )
-            if request.activate:
-                updated_event = workspace.event.model_copy(
-                    update={"active_plan_id": saved_plan.plan_id}
+            with self._repo.transaction():
+                live_event = self._repo.get_event(event_id, for_update=True)
+                if live_event is None:
+                    raise NotFoundError(f"Event '{event_id}' not found")
+                live_workspace = self._repo.get_event_workspace(event_id)
+                assert live_workspace is not None
+
+                # Re-validate the solver output against live DB state so concurrent edits
+                # made while CP-SAT was solving outside the lock cannot violate constraints.
+                live_violations = validate_solution(
+                    event=live_event,
+                    tables=live_workspace.tables,
+                    all_guests=live_workspace.guests,
+                    conflicts=live_workspace.conflicts,
+                    locked_assignments=locked_map,
+                    assignments=output.assignments,
                 )
-                self._repo.update_event(updated_event)
+                if live_violations:
+                    raise ConcurrencyConflictError(
+                        "Wedding data changed while optimization was running; please retry: "
+                        + "; ".join(v.message for v in live_violations[:5])
+                    )
+
+                existing_plans = self._collect_all(
+                    lambda c: self._repo.list_plans(event_id, limit=500, cursor=c)
+                )
+                next_version = max((p.version for p in existing_plans), default=0) + 1
+                now = datetime.now(timezone.utc)
+
+                plan_obj = SeatingPlan(
+                    plan_id=plan_id,
+                    event_id=event_id,
+                    version=next_version,
+                    revision=1,
+                    baseline_plan_id=baseline_plan_id,
+                    baseline_revision=baseline_revision,
+                    trigger=request.trigger,
+                    status=output.status,
+                    objective_score=output.objective_score,
+                    satisfaction_pct=output.satisfaction_pct,
+                    churn_count=output.summary.churn_count,
+                    assignment_count=len(output.assignments),
+                    metrics={
+                        "execution_time_ms": output.summary.execution_time_ms,
+                        "occupancy_pct": output.summary.occupancy_pct,
+                        "tables_used": float(output.summary.tables_used),
+                        "num_variables": float(output.summary.num_variables),
+                        "num_constraints": float(output.summary.num_constraints),
+                        "optimality_proven": 1.0 if output.summary.optimality_proven else 0.0,
+                        "group_cohesion_pct": output.summary.group_cohesion_pct,
+                        "group_split_count": float(output.summary.group_split_count),
+                        "elderly_comfort_pct": output.summary.elderly_comfort_pct,
+                        "stability_pct": output.summary.stability_pct,
+                        "recomputed_objective_score": (
+                            output.summary.recomputed_objective_score
+                            if output.summary.recomputed_objective_score is not None
+                            else 0.0
+                        ),
+                    },
+                    diagnostics=output.diagnostics,
+                    created_at=now,
+                    updated_at=now,
+                )
+                saved_plan = self._repo.save_plan_and_assignments(
+                    plan_obj, output.assignments
+                )
+                self._audit(
+                    event_id=event_id,
+                    entity_type="plan",
+                    entity_id=saved_plan.plan_id,
+                    action="plan.generated",
+                    summary=(
+                        f"Generated plan v{saved_plan.version} "
+                        f"({saved_plan.status.value}, {saved_plan.assignment_count} assignments)"
+                    ),
+                    details={
+                        "version": saved_plan.version,
+                        "status": saved_plan.status.value,
+                        "trigger": saved_plan.trigger.value,
+                        "activated": request.activate,
+                        "assignment_count": saved_plan.assignment_count,
+                    },
+                )
+                if request.activate:
+                    updated_event = live_event.model_copy(
+                        update={
+                            "active_plan_id": saved_plan.plan_id,
+                            "version": live_event.version + 1,
+                            "updated_at": now,
+                        }
+                    )
+                    self._repo.update_event(updated_event)
+                    self._audit(
+                        event_id=event_id,
+                        entity_type="plan",
+                        entity_id=saved_plan.plan_id,
+                        action="plan.activated",
+                        summary=f"Activated plan v{saved_plan.version} upon generation",
+                        details={
+                            "version": saved_plan.version,
+                            "previous_active_plan_id": live_event.active_plan_id,
+                        },
+                    )
             persisted = True
+            self._notify(
+                event_id,
+                "plan.activated" if request.activate else "plan.generated",
+                {"plan_id": saved_plan.plan_id, "version": saved_plan.version},
+            )
 
         return OptimizePlanResponse(
             status=output.status,
@@ -222,81 +338,111 @@ class OptimizationService:
         )
 
     def activate_plan(self, event_id: str, plan_id: str) -> ActivatePlanResponse:
-        """Explicitly activate a validated candidate plan without altering it on failure."""
-        workspace = self._repo.get_event_workspace(event_id)
-        if workspace is None:
-            raise NotFoundError(f"Event '{event_id}' not found")
+        """Explicitly activate a validated candidate plan atomically without altering it on failure."""
+        with self._repo.transaction():
+            live_event = self._repo.get_event(event_id, for_update=True)
+            if live_event is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
+            workspace = self._repo.get_event_workspace(event_id)
+            if workspace is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
 
-        plan = self._repo.get_plan(event_id, plan_id)
-        if plan is None or plan.event_id != event_id:
-            raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
+            plan = self._repo.get_plan(event_id, plan_id, for_update=True)
+            if plan is None or plan.event_id != event_id:
+                raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
 
-        if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
-            raise DomainValidationError(
-                f"Cannot activate plan '{plan_id}' with status '{plan.status.value}'."
-            )
+            if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
+                raise DomainValidationError(
+                    f"Cannot activate plan '{plan_id}' with status '{plan.status.value}'."
+                )
 
-        # Verify recorded baseline active plan ID and revision still match before activation
-        current_active_id = workspace.event.active_plan_id
-        if current_active_id != plan.plan_id:
-            current_active_plan = (
-                self._repo.get_plan(event_id, current_active_id)
-                if current_active_id is not None
-                else None
-            )
-            current_active_revision = (
-                current_active_plan.revision if current_active_plan is not None else None
-            )
-            if plan.baseline_plan_id != current_active_id:
-                if current_active_plan is not None:
+            # Verify recorded baseline active plan ID and revision still match before activation
+            current_active_id = live_event.active_plan_id
+            if current_active_id != plan.plan_id:
+                current_active_plan = (
+                    self._repo.get_plan(event_id, current_active_id, for_update=True)
+                    if current_active_id is not None
+                    else None
+                )
+                current_active_revision = (
+                    current_active_plan.revision if current_active_plan is not None else None
+                )
+                if plan.baseline_plan_id != current_active_id:
+                    if current_active_plan is not None:
+                        raise DomainValidationError(
+                            f"Plan '{plan_id}' is stale: active plan changed to "
+                            f"v{current_active_plan.version} (rev {current_active_revision}) "
+                            "after this candidate was generated."
+                        )
                     raise DomainValidationError(
-                        f"Plan '{plan_id}' is stale: active plan changed to "
-                        f"v{current_active_plan.version} (rev {current_active_revision}) "
-                        "after this candidate was generated."
+                        f"Plan '{plan_id}' is stale: baseline active plan "
+                        f"'{plan.baseline_plan_id}' is no longer active."
                     )
-                raise DomainValidationError(
-                    f"Plan '{plan_id}' is stale: baseline active plan "
-                    f"'{plan.baseline_plan_id}' is no longer active."
+                if (
+                    current_active_id is not None
+                    and plan.baseline_revision != current_active_revision
+                ):
+                    active_version = (
+                        current_active_plan.version if current_active_plan is not None else "?"
+                    )
+                    raise DomainValidationError(
+                        f"Plan '{plan_id}' is stale: active plan v{active_version} "
+                        f"was modified (revision {plan.baseline_revision} -> "
+                        f"{current_active_revision}) after this candidate was generated."
+                    )
+
+            assignments = self._collect_all(
+                lambda c: self._repo.list_plan_assignments(
+                    event_id, plan_id, limit=500, cursor=c
                 )
-            if (
-                current_active_id is not None
-                and plan.baseline_revision != current_active_revision
-            ):
-                active_version = (
-                    current_active_plan.version if current_active_plan is not None else "?"
-                )
+            )
+            locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
+            violations = validate_solution(
+                event=live_event,
+                tables=workspace.tables,
+                all_guests=workspace.guests,
+                conflicts=workspace.conflicts,
+                locked_assignments=locked_map,
+                assignments=assignments,
+            )
+            if violations:
                 raise DomainValidationError(
-                    f"Plan '{plan_id}' is stale: active plan v{active_version} "
-                    f"was modified (revision {plan.baseline_revision} -> "
-                    f"{current_active_revision}) after this candidate was generated."
+                    f"Plan '{plan_id}' is stale or violates current event constraints: "
+                    + "; ".join(v.message for v in violations)
                 )
 
-        assignments = self._collect_all(
-            lambda c: self._repo.list_plan_assignments(
-                event_id, plan_id, limit=500, cursor=c
+            now = datetime.now(timezone.utc)
+            activated_plan = self._repo.save_plan_and_assignments(
+                plan.model_copy(update={"updated_at": now}),
+                assignments,
+                expected_revision=plan.revision,
             )
-        )
-        locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
-        violations = validate_solution(
-            event=workspace.event,
-            tables=workspace.tables,
-            all_guests=workspace.guests,
-            conflicts=workspace.conflicts,
-            locked_assignments=locked_map,
-            assignments=assignments,
-        )
-        if violations:
-            raise DomainValidationError(
-                f"Plan '{plan_id}' is stale or violates current event constraints: "
-                + "; ".join(v.message for v in violations)
+            updated_event = self._repo.update_event(
+                live_event.model_copy(
+                    update={
+                        "active_plan_id": activated_plan.plan_id,
+                        "version": live_event.version + 1,
+                        "updated_at": now,
+                    }
+                ),
+                expected_version=live_event.version,
             )
-
-        activated_plan = self._repo.save_plan_and_assignments(
-            plan.model_copy(update={"updated_at": datetime.now(timezone.utc)}),
-            assignments,
-        )
-        updated_event = self._repo.update_event(
-            workspace.event.model_copy(update={"active_plan_id": activated_plan.plan_id})
+            self._audit(
+                event_id=event_id,
+                entity_type="plan",
+                entity_id=activated_plan.plan_id,
+                action="plan.activated",
+                summary=f"Activated seating plan v{activated_plan.version} (rev {activated_plan.revision})",
+                details={
+                    "version": activated_plan.version,
+                    "revision": activated_plan.revision,
+                    "previous_active_plan_id": current_active_id,
+                },
+            )
+        self._notify(
+            event_id,
+            "plan.activated",
+            {"plan_id": activated_plan.plan_id, "version": activated_plan.version},
         )
         return ActivatePlanResponse(event=updated_event, plan=activated_plan)
 
@@ -304,196 +450,408 @@ class OptimizationService:
         self, event_id: str, plan_id: str, request: MoveGuestRequest
     ) -> PlanDetailResponse:
         """Manually move a confirmed guest to another table with full backend validation."""
-        workspace = self._repo.get_event_workspace(event_id)
-        if workspace is None:
-            raise NotFoundError(f"Event '{event_id}' not found")
+        with self._repo.transaction():
+            plan = self._repo.get_plan(event_id, plan_id, for_update=True)
+            workspace = self._repo.get_event_workspace(event_id)
+            if workspace is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
+            if plan is None or plan.event_id != event_id:
+                raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
 
-        plan = self._repo.get_plan(event_id, plan_id)
-        if plan is None or plan.event_id != event_id:
-            raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
-
-        if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
-            raise DomainValidationError(
-                f"Cannot modify plan '{plan_id}' with status '{plan.status.value}'."
-            )
-
-        guest_by_id = {g.guest_id: g for g in workspace.guests}
-        table_by_id = {t.table_id: t for t in workspace.tables}
-
-        guest = guest_by_id.get(request.guest_id)
-        if guest is None:
-            raise NotFoundError(
-                f"Guest '{request.guest_id}' not found in event '{event_id}'"
-            )
-        if guest.rsvp_status != RsvpStatus.CONFIRMED:
-            raise DomainValidationError(
-                f"Cannot assign guest '{guest.name}' with RSVP status '{guest.rsvp_status.value}'; "
-                "only confirmed guests can hold seats."
-            )
-
-        target_table = table_by_id.get(request.target_table_id)
-        if target_table is None:
-            raise NotFoundError(
-                f"Table '{request.target_table_id}' not found in event '{event_id}'"
-            )
-
-        assignments = self._collect_all(
-            lambda c: self._repo.list_plan_assignments(
-                event_id, plan_id, limit=500, cursor=c
-            )
-        )
-        by_guest = {a.guest_id: a for a in assignments}
-        current = by_guest.get(request.guest_id)
-        if current is None:
-            raise DomainValidationError(
-                f"Guest '{guest.name}' has no assignment in plan '{plan_id}'."
-            )
-
-        if current.is_locked:
-            src_label = table_by_id.get(current.table_id)
-            label_str = src_label.label if src_label else current.table_id
-            raise ConflictError(
-                f"Guest '{guest.name}' is locked to '{label_str}'. Unlock before moving."
-            )
-
-        # Accessibility check
-        if guest.needs_wheelchair and not target_table.is_wheelchair_accessible:
-            raise DomainValidationError(
-                f"Wheelchair-accessible seating required for '{guest.name}', "
-                f"but '{target_table.label}' is not wheelchair accessible."
-            )
-
-        # Capacity check (excluding moving guest if already at target table)
-        occupants_at_target = [
-            a.guest_id
-            for a in assignments
-            if a.table_id == request.target_table_id and a.guest_id != request.guest_id
-        ]
-        if len(occupants_at_target) + 1 > target_table.capacity:
-            raise DomainValidationError(
-                f"Table '{target_table.label}' is at full capacity "
-                f"({len(occupants_at_target)}/{target_table.capacity})."
-            )
-
-        # Symmetric conflict check against all guests seated at target table
-        target_set = set(occupants_at_target)
-        for conflict in workspace.conflicts:
-            other_id: Optional[str] = None
-            if conflict.guest_a_id == request.guest_id:
-                other_id = conflict.guest_b_id
-            elif conflict.guest_b_id == request.guest_id:
-                other_id = conflict.guest_a_id
-            if other_id and other_id in target_set:
-                other_guest = guest_by_id.get(other_id)
-                other_name = other_guest.name if other_guest else other_id
-                reason_suffix = f" ({conflict.reason})" if conflict.reason else ""
-                raise DomainValidationError(
-                    f"Conflict violation: '{guest.name}' cannot share table "
-                    f"'{target_table.label}' with '{other_name}'{reason_suffix}."
+            if (
+                request.expected_revision is not None
+                and plan.revision != request.expected_revision
+            ):
+                raise ConcurrencyConflictError(
+                    f"Plan '{plan_id}' was modified concurrently "
+                    f"(expected revision {request.expected_revision}, current revision {plan.revision})."
                 )
 
-        # Build updated state completely in memory and validate before writing
-        guest_to_table = {a.guest_id: a.table_id for a in assignments}
-        guest_to_table[request.guest_id] = request.target_table_id
+            if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
+                raise DomainValidationError(
+                    f"Cannot modify plan '{plan_id}' with status '{plan.status.value}'."
+                )
 
-        locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
-        if request.lock_after_move is True:
-            locked_map[request.guest_id] = request.target_table_id
-        elif request.lock_after_move is False:
-            locked_map.pop(request.guest_id, None)
+            guest_by_id = {g.guest_id: g for g in workspace.guests}
+            table_by_id = {t.table_id: t for t in workspace.tables}
 
-        manual_guest_ids = {a.guest_id for a in assignments if a.is_manual}
-        manual_guest_ids.add(request.guest_id)
+            guest = guest_by_id.get(request.guest_id)
+            if guest is None:
+                raise NotFoundError(
+                    f"Guest '{request.guest_id}' not found in event '{event_id}'"
+                )
+            if guest.rsvp_status != RsvpStatus.CONFIRMED:
+                raise DomainValidationError(
+                    f"Cannot assign guest '{guest.name}' with RSVP status '{guest.rsvp_status.value}'; "
+                    "only confirmed guests can hold seats."
+                )
 
-        changed_from_overrides: dict[str, Optional[str]] = {
-            a.guest_id: a.changed_from_table_id for a in assignments
-        }
-        if current.table_id != request.target_table_id:
-            changed_from_overrides[request.guest_id] = current.table_id
+            target_table = table_by_id.get(request.target_table_id)
+            if target_table is None:
+                raise NotFoundError(
+                    f"Table '{request.target_table_id}' not found in event '{event_id}'"
+                )
 
-        return self._rebuild_and_save_plan(
-            workspace=workspace,
-            plan=plan,
-            guest_to_table=guest_to_table,
-            locked_map=locked_map,
-            manual_guest_ids=manual_guest_ids,
-            changed_from_overrides=changed_from_overrides,
-            previous_assignments=assignments,
-            failure_prefix="Manual reassignment leaves plan invalid",
+            assignments = self._collect_all(
+                lambda c: self._repo.list_plan_assignments(
+                    event_id, plan_id, limit=500, cursor=c
+                )
+            )
+            by_guest = {a.guest_id: a for a in assignments}
+            current = by_guest.get(request.guest_id)
+            if current is None:
+                raise DomainValidationError(
+                    f"Guest '{guest.name}' has no assignment in plan '{plan_id}'."
+                )
+
+            if current.is_locked:
+                src_label = table_by_id.get(current.table_id)
+                label_str = src_label.label if src_label else current.table_id
+                raise ConflictError(
+                    f"Guest '{guest.name}' is locked to '{label_str}'. Unlock before moving."
+                )
+
+            # Accessibility check
+            if guest.needs_wheelchair and not target_table.is_wheelchair_accessible:
+                raise DomainValidationError(
+                    f"Wheelchair-accessible seating required for '{guest.name}', "
+                    f"but '{target_table.label}' is not wheelchair accessible."
+                )
+
+            # Capacity check (excluding moving guest if already at target table)
+            occupants_at_target = [
+                a.guest_id
+                for a in assignments
+                if a.table_id == request.target_table_id and a.guest_id != request.guest_id
+            ]
+            if len(occupants_at_target) + 1 > target_table.capacity:
+                raise DomainValidationError(
+                    f"Table '{target_table.label}' is at full capacity "
+                    f"({len(occupants_at_target)}/{target_table.capacity})."
+                )
+
+            # Symmetric conflict check against all guests seated at target table
+            target_set = set(occupants_at_target)
+            for conflict in workspace.conflicts:
+                other_id: Optional[str] = None
+                if conflict.guest_a_id == request.guest_id:
+                    other_id = conflict.guest_b_id
+                elif conflict.guest_b_id == request.guest_id:
+                    other_id = conflict.guest_a_id
+                if other_id and other_id in target_set:
+                    other_guest = guest_by_id.get(other_id)
+                    other_name = other_guest.name if other_guest else other_id
+                    reason_suffix = f" ({conflict.reason})" if conflict.reason else ""
+                    raise DomainValidationError(
+                        f"Conflict violation: '{guest.name}' cannot share table "
+                        f"'{target_table.label}' with '{other_name}'{reason_suffix}."
+                    )
+
+            # Build updated state completely in memory and validate before writing
+            guest_to_table = {a.guest_id: a.table_id for a in assignments}
+            guest_to_table[request.guest_id] = request.target_table_id
+
+            locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
+            if request.lock_after_move is True:
+                locked_map[request.guest_id] = request.target_table_id
+            elif request.lock_after_move is False:
+                locked_map.pop(request.guest_id, None)
+
+            manual_guest_ids = {a.guest_id for a in assignments if a.is_manual}
+            manual_guest_ids.add(request.guest_id)
+
+            changed_from_overrides: dict[str, Optional[str]] = {
+                a.guest_id: a.changed_from_table_id for a in assignments
+            }
+            if current.table_id != request.target_table_id:
+                changed_from_overrides[request.guest_id] = current.table_id
+
+            result = self._rebuild_and_save_plan(
+                workspace=workspace,
+                plan=plan,
+                guest_to_table=guest_to_table,
+                locked_map=locked_map,
+                manual_guest_ids=manual_guest_ids,
+                changed_from_overrides=changed_from_overrides,
+                previous_assignments=assignments,
+                failure_prefix="Manual reassignment leaves plan invalid",
+            )
+            src_tbl = table_by_id.get(current.table_id)
+            self._audit(
+                event_id=event_id,
+                entity_type="seat_assignment",
+                entity_id=f"{plan_id}:{request.guest_id}",
+                action="assignment.moved",
+                summary=(
+                    f"Moved '{guest.name}' from '{src_tbl.label if src_tbl else current.table_id}' "
+                    f"to '{target_table.label}' (plan v{result.plan.version} rev {result.plan.revision})"
+                ),
+                details={
+                    "plan_id": plan_id,
+                    "guest_id": request.guest_id,
+                    "from_table_id": current.table_id,
+                    "to_table_id": request.target_table_id,
+                    "revision": result.plan.revision,
+                },
+            )
+        self._notify(
+            event_id,
+            "assignment.updated",
+            {"plan_id": plan_id, "revision": result.plan.revision},
         )
+        return result
 
     def assign_seat(
         self, event_id: str, plan_id: str, request: AssignSeatRequest
     ) -> PlanDetailResponse:
-        """Apply a chair-level drag-and-drop edit from the interactive venue canvas.
-
-        Supports seating an unassigned confirmed guest, moving a guest to a specific
-        chair, swapping two guests' chairs, and unseating a guest. Every variant runs
-        the same hard-constraint validation as the optimizer before anything is
-        written, and the plan's metrics and objective score are recomputed in full.
-        """
-        workspace = self._repo.get_event_workspace(event_id)
-        if workspace is None:
-            raise NotFoundError(f"Event '{event_id}' not found")
-
-        plan = self._repo.get_plan(event_id, plan_id)
-        if plan is None or plan.event_id != event_id:
-            raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
-
-        if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
-            raise DomainValidationError(
-                f"Cannot modify plan '{plan_id}' with status '{plan.status.value}'."
-            )
-
-        guest_by_id = {g.guest_id: g for g in workspace.guests}
-        table_by_id = {t.table_id: t for t in workspace.tables}
-
-        guest = guest_by_id.get(request.guest_id)
-        if guest is None:
-            raise NotFoundError(
-                f"Guest '{request.guest_id}' not found in event '{event_id}'"
-            )
-        if guest.rsvp_status != RsvpStatus.CONFIRMED:
-            raise DomainValidationError(
-                f"Cannot seat guest '{guest.name}' with RSVP status "
-                f"'{guest.rsvp_status.value}'; only confirmed guests can hold seats."
-            )
-
-        assignments = self._collect_all(
-            lambda c: self._repo.list_plan_assignments(
-                event_id, plan_id, limit=500, cursor=c
-            )
+        """Apply a chair-level drag-and-drop edit from the interactive venue canvas."""
+        result = self._assign_seat_tx(event_id, plan_id, request)
+        self._notify(
+            event_id,
+            "assignment.updated",
+            {"plan_id": plan_id, "revision": result.plan.revision},
         )
-        by_guest = {a.guest_id: a for a in assignments}
-        current = by_guest.get(request.guest_id)
+        return result
 
-        if current is not None and current.is_locked:
-            src_table = table_by_id.get(current.table_id)
-            src_label = src_table.label if src_table else current.table_id
-            raise ConflictError(
-                f"Guest '{guest.name}' is locked to '{src_label}'. Unlock before moving."
+    def _assign_seat_tx(
+        self, event_id: str, plan_id: str, request: AssignSeatRequest
+    ) -> PlanDetailResponse:
+        """Transactional body of assign_seat (broadcast happens strictly after commit)."""
+        with self._repo.transaction():
+            plan = self._repo.get_plan(event_id, plan_id, for_update=True)
+            workspace = self._repo.get_event_workspace(event_id)
+            if workspace is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
+            if plan is None or plan.event_id != event_id:
+                raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
+
+            if (
+                request.expected_revision is not None
+                and plan.revision != request.expected_revision
+            ):
+                raise ConcurrencyConflictError(
+                    f"Plan '{plan_id}' was modified concurrently "
+                    f"(expected revision {request.expected_revision}, current revision {plan.revision})."
+                )
+
+            if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
+                raise DomainValidationError(
+                    f"Cannot modify plan '{plan_id}' with status '{plan.status.value}'."
+                )
+
+            guest_by_id = {g.guest_id: g for g in workspace.guests}
+            table_by_id = {t.table_id: t for t in workspace.tables}
+
+            guest = guest_by_id.get(request.guest_id)
+            if guest is None:
+                raise NotFoundError(
+                    f"Guest '{request.guest_id}' not found in event '{event_id}'"
+                )
+            if guest.rsvp_status != RsvpStatus.CONFIRMED:
+                raise DomainValidationError(
+                    f"Cannot seat guest '{guest.name}' with RSVP status "
+                    f"'{guest.rsvp_status.value}'; only confirmed guests can hold seats."
+                )
+
+            assignments = self._collect_all(
+                lambda c: self._repo.list_plan_assignments(
+                    event_id, plan_id, limit=500, cursor=c
+                )
+            )
+            by_guest = {a.guest_id: a for a in assignments}
+            current = by_guest.get(request.guest_id)
+
+            if current is not None and current.is_locked:
+                src_table = table_by_id.get(current.table_id)
+                src_label = src_table.label if src_table else current.table_id
+                raise ConflictError(
+                    f"Guest '{guest.name}' is locked to '{src_label}'. Unlock before moving."
+                )
+
+            guest_to_table = {a.guest_id: a.table_id for a in assignments}
+            seat_overrides = {a.guest_id: a.seat_index for a in assignments}
+            locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
+            manual_guest_ids = {a.guest_id for a in assignments if a.is_manual}
+            changed_from_overrides: dict[str, Optional[str]] = {
+                a.guest_id: a.changed_from_table_id for a in assignments
+            }
+
+            # --- Unseat ---
+            if request.target_table_id is None:
+                if current is None:
+                    raise DomainValidationError(
+                        f"Guest '{guest.name}' is already unassigned in plan '{plan_id}'."
+                    )
+                guest_to_table.pop(request.guest_id, None)
+                seat_overrides.pop(request.guest_id, None)
+                locked_map.pop(request.guest_id, None)
+                manual_guest_ids.add(request.guest_id)
+                changed_from_overrides[request.guest_id] = current.table_id
+                result = self._rebuild_and_save_plan(
+                    workspace=workspace,
+                    plan=plan,
+                    guest_to_table=guest_to_table,
+                    locked_map=locked_map,
+                    manual_guest_ids=manual_guest_ids,
+                    changed_from_overrides=changed_from_overrides,
+                    previous_assignments=assignments,
+                    seat_index_overrides=seat_overrides,
+                    require_full_assignment=False,
+                    failure_prefix="Unseating this guest leaves the plan invalid",
+                )
+                self._audit(
+                    event_id=event_id,
+                    entity_type="seat_assignment",
+                    entity_id=f"{plan_id}:{request.guest_id}",
+                    action="assignment.unseated",
+                    summary=(
+                        f"Unseated '{guest.name}' (plan v{result.plan.version} rev {result.plan.revision})"
+                    ),
+                    details={
+                        "plan_id": plan_id,
+                        "guest_id": request.guest_id,
+                        "from_table_id": current.table_id,
+                        "revision": result.plan.revision,
+                    },
+                )
+                return result
+
+            target_table = table_by_id.get(request.target_table_id)
+            if target_table is None:
+                raise NotFoundError(
+                    f"Table '{request.target_table_id}' not found in event '{event_id}'"
+                )
+
+            if guest.needs_wheelchair and not target_table.is_wheelchair_accessible:
+                raise DomainValidationError(
+                    f"Wheelchair-accessible seating required for '{guest.name}', "
+                    f"but '{target_table.label}' is not wheelchair accessible."
+                )
+
+            seat_index = request.target_seat_index
+            if seat_index is not None and seat_index >= target_table.capacity:
+                raise DomainValidationError(
+                    f"Chair {seat_index + 1} does not exist at '{target_table.label}' "
+                    f"({target_table.capacity} chairs)."
+                )
+
+            occupant: Optional[SeatAssignment] = None
+            if seat_index is not None:
+                occupant = next(
+                    (
+                        a
+                        for a in assignments
+                        if a.table_id == request.target_table_id
+                        and a.seat_index == seat_index
+                        and a.guest_id != request.guest_id
+                    ),
+                    None,
+                )
+
+            if occupant is not None and request.on_occupied == "reject":
+                other = guest_by_id.get(occupant.guest_id)
+                raise ConflictError(
+                    f"Chair {seat_index + 1} at '{target_table.label}' is already taken by "
+                    f"'{other.name if other else occupant.guest_id}'."
+                )
+
+            if occupant is not None and occupant.is_locked:
+                other = guest_by_id.get(occupant.guest_id)
+                raise ConflictError(
+                    f"Chair {seat_index + 1} at '{target_table.label}' holds locked guest "
+                    f"'{other.name if other else occupant.guest_id}'. Unlock before swapping."
+                )
+
+            occupant_guest = guest_by_id.get(occupant.guest_id) if occupant else None
+            if (
+                occupant_guest is not None
+                and current is not None
+                and occupant.table_id != current.table_id
+                and occupant_guest.needs_wheelchair
+                and not table_by_id[current.table_id].is_wheelchair_accessible
+            ):
+                raise DomainValidationError(
+                    f"Swap rejected: '{occupant_guest.name}' requires wheelchair-accessible "
+                    f"seating and '{table_by_id[current.table_id].label}' is not accessible."
+                )
+
+            # Capacity: a swap never changes head counts, any other move adds one occupant.
+            if occupant is None:
+                seated_at_target = sum(
+                    1
+                    for a in assignments
+                    if a.table_id == request.target_table_id
+                    and a.guest_id != request.guest_id
+                )
+                if seated_at_target + 1 > target_table.capacity:
+                    raise DomainValidationError(
+                        f"Table '{target_table.label}' is at full capacity "
+                        f"({seated_at_target}/{target_table.capacity})."
+                    )
+
+            # Symmetric conflicts against everyone who will remain at the target table.
+            remaining_at_target = {
+                a.guest_id
+                for a in assignments
+                if a.table_id == request.target_table_id and a.guest_id != request.guest_id
+            }
+            if occupant is not None and occupant.table_id == request.target_table_id:
+                remaining_at_target.discard(occupant.guest_id)
+            self._assert_no_conflicts(
+                workspace=workspace,
+                guest=guest,
+                guest_by_id=guest_by_id,
+                table_label=target_table.label,
+                occupant_ids=remaining_at_target,
             )
 
-        guest_to_table = {a.guest_id: a.table_id for a in assignments}
-        seat_overrides = {a.guest_id: a.seat_index for a in assignments}
-        locked_map = {a.guest_id: a.table_id for a in assignments if a.is_locked}
-        manual_guest_ids = {a.guest_id for a in assignments if a.is_manual}
-        changed_from_overrides: dict[str, Optional[str]] = {
-            a.guest_id: a.changed_from_table_id for a in assignments
-        }
-
-        # --- Unseat ---
-        if request.target_table_id is None:
-            if current is None:
-                raise DomainValidationError(
-                    f"Guest '{guest.name}' is already unassigned in plan '{plan_id}'."
+            if occupant is not None and current is not None:
+                # The displaced guest inherits the mover's previous chair.
+                swap_target_ids = {
+                    a.guest_id
+                    for a in assignments
+                    if a.table_id == current.table_id
+                    and a.guest_id not in (request.guest_id, occupant.guest_id)
+                }
+                self._assert_no_conflicts(
+                    workspace=workspace,
+                    guest=occupant_guest or guest,
+                    guest_by_id=guest_by_id,
+                    table_label=table_by_id[current.table_id].label,
+                    occupant_ids=swap_target_ids,
                 )
-            guest_to_table.pop(request.guest_id, None)
-            seat_overrides.pop(request.guest_id, None)
-            locked_map.pop(request.guest_id, None)
+                guest_to_table[occupant.guest_id] = current.table_id
+                seat_overrides[occupant.guest_id] = current.seat_index
+                manual_guest_ids.add(occupant.guest_id)
+                if current.table_id != occupant.table_id:
+                    changed_from_overrides[occupant.guest_id] = occupant.table_id
+            elif occupant is not None:
+                # Mover was unassigned: there is no chair to swap into, so unseat the occupant.
+                guest_to_table.pop(occupant.guest_id, None)
+                seat_overrides.pop(occupant.guest_id, None)
+                manual_guest_ids.add(occupant.guest_id)
+                changed_from_overrides[occupant.guest_id] = occupant.table_id
+
+            guest_to_table[request.guest_id] = request.target_table_id
+            if seat_index is not None:
+                seat_overrides[request.guest_id] = seat_index
+            else:
+                seat_overrides.pop(request.guest_id, None)
             manual_guest_ids.add(request.guest_id)
-            changed_from_overrides[request.guest_id] = current.table_id
-            return self._rebuild_and_save_plan(
+            if current is not None and current.table_id != request.target_table_id:
+                changed_from_overrides[request.guest_id] = current.table_id
+
+            if request.lock_after_move is True:
+                locked_map[request.guest_id] = request.target_table_id
+            elif request.lock_after_move is False:
+                locked_map.pop(request.guest_id, None)
+
+            confirmed_ids = {
+                g.guest_id for g in workspace.guests if g.rsvp_status == RsvpStatus.CONFIRMED
+            }
+            require_full = confirmed_ids.issubset(set(guest_to_table.keys()))
+
+            result = self._rebuild_and_save_plan(
                 workspace=workspace,
                 plan=plan,
                 guest_to_table=guest_to_table,
@@ -502,157 +860,29 @@ class OptimizationService:
                 changed_from_overrides=changed_from_overrides,
                 previous_assignments=assignments,
                 seat_index_overrides=seat_overrides,
-                require_full_assignment=False,
-                failure_prefix="Unseating this guest leaves the plan invalid",
+                require_full_assignment=require_full,
+                failure_prefix="Seat assignment leaves plan invalid",
             )
-
-        target_table = table_by_id.get(request.target_table_id)
-        if target_table is None:
-            raise NotFoundError(
-                f"Table '{request.target_table_id}' not found in event '{event_id}'"
-            )
-
-        if guest.needs_wheelchair and not target_table.is_wheelchair_accessible:
-            raise DomainValidationError(
-                f"Wheelchair-accessible seating required for '{guest.name}', "
-                f"but '{target_table.label}' is not wheelchair accessible."
-            )
-
-        seat_index = request.target_seat_index
-        if seat_index is not None and seat_index >= target_table.capacity:
-            raise DomainValidationError(
-                f"Chair {seat_index + 1} does not exist at '{target_table.label}' "
-                f"({target_table.capacity} chairs)."
-            )
-
-        occupant: Optional[SeatAssignment] = None
-        if seat_index is not None:
-            occupant = next(
-                (
-                    a
-                    for a in assignments
-                    if a.table_id == request.target_table_id
-                    and a.seat_index == seat_index
-                    and a.guest_id != request.guest_id
+            self._audit(
+                event_id=event_id,
+                entity_type="seat_assignment",
+                entity_id=f"{plan_id}:{request.guest_id}",
+                action="assignment.swapped" if occupant is not None else "assignment.seated",
+                summary=(
+                    f"Assigned '{guest.name}' to '{target_table.label}'"
+                    + (f" chair {seat_index + 1}" if seat_index is not None else "")
+                    + (f" (swapped with '{occupant_guest.name}')" if occupant_guest is not None else "")
                 ),
-                None,
+                details={
+                    "plan_id": plan_id,
+                    "guest_id": request.guest_id,
+                    "target_table_id": request.target_table_id,
+                    "target_seat_index": seat_index,
+                    "swapped_with_guest_id": occupant.guest_id if occupant is not None else None,
+                    "revision": result.plan.revision,
+                },
             )
-
-        if occupant is not None and request.on_occupied == "reject":
-            other = guest_by_id.get(occupant.guest_id)
-            raise ConflictError(
-                f"Chair {seat_index + 1} at '{target_table.label}' is already taken by "
-                f"'{other.name if other else occupant.guest_id}'."
-            )
-
-        if occupant is not None and occupant.is_locked:
-            other = guest_by_id.get(occupant.guest_id)
-            raise ConflictError(
-                f"Chair {seat_index + 1} at '{target_table.label}' holds locked guest "
-                f"'{other.name if other else occupant.guest_id}'. Unlock before swapping."
-            )
-
-        occupant_guest = guest_by_id.get(occupant.guest_id) if occupant else None
-        if (
-            occupant_guest is not None
-            and current is not None
-            and occupant.table_id != current.table_id
-            and occupant_guest.needs_wheelchair
-            and not table_by_id[current.table_id].is_wheelchair_accessible
-        ):
-            raise DomainValidationError(
-                f"Swap rejected: '{occupant_guest.name}' requires wheelchair-accessible "
-                f"seating and '{table_by_id[current.table_id].label}' is not accessible."
-            )
-
-        # Capacity: a swap never changes head counts, any other move adds one occupant.
-        if occupant is None:
-            seated_at_target = sum(
-                1
-                for a in assignments
-                if a.table_id == request.target_table_id
-                and a.guest_id != request.guest_id
-            )
-            if seated_at_target + 1 > target_table.capacity:
-                raise DomainValidationError(
-                    f"Table '{target_table.label}' is at full capacity "
-                    f"({seated_at_target}/{target_table.capacity})."
-                )
-
-        # Symmetric conflicts against everyone who will remain at the target table.
-        remaining_at_target = {
-            a.guest_id
-            for a in assignments
-            if a.table_id == request.target_table_id and a.guest_id != request.guest_id
-        }
-        if occupant is not None and occupant.table_id == request.target_table_id:
-            remaining_at_target.discard(occupant.guest_id)
-        self._assert_no_conflicts(
-            workspace=workspace,
-            guest=guest,
-            guest_by_id=guest_by_id,
-            table_label=target_table.label,
-            occupant_ids=remaining_at_target,
-        )
-
-        if occupant is not None and current is not None:
-            # The displaced guest inherits the mover's previous chair.
-            swap_target_ids = {
-                a.guest_id
-                for a in assignments
-                if a.table_id == current.table_id
-                and a.guest_id not in (request.guest_id, occupant.guest_id)
-            }
-            self._assert_no_conflicts(
-                workspace=workspace,
-                guest=occupant_guest or guest,
-                guest_by_id=guest_by_id,
-                table_label=table_by_id[current.table_id].label,
-                occupant_ids=swap_target_ids,
-            )
-            guest_to_table[occupant.guest_id] = current.table_id
-            seat_overrides[occupant.guest_id] = current.seat_index
-            manual_guest_ids.add(occupant.guest_id)
-            if current.table_id != occupant.table_id:
-                changed_from_overrides[occupant.guest_id] = occupant.table_id
-        elif occupant is not None:
-            # Mover was unassigned: there is no chair to swap into, so unseat the occupant.
-            guest_to_table.pop(occupant.guest_id, None)
-            seat_overrides.pop(occupant.guest_id, None)
-            manual_guest_ids.add(occupant.guest_id)
-            changed_from_overrides[occupant.guest_id] = occupant.table_id
-
-        guest_to_table[request.guest_id] = request.target_table_id
-        if seat_index is not None:
-            seat_overrides[request.guest_id] = seat_index
-        else:
-            seat_overrides.pop(request.guest_id, None)
-        manual_guest_ids.add(request.guest_id)
-        if current is not None and current.table_id != request.target_table_id:
-            changed_from_overrides[request.guest_id] = current.table_id
-
-        if request.lock_after_move is True:
-            locked_map[request.guest_id] = request.target_table_id
-        elif request.lock_after_move is False:
-            locked_map.pop(request.guest_id, None)
-
-        confirmed_ids = {
-            g.guest_id for g in workspace.guests if g.rsvp_status == RsvpStatus.CONFIRMED
-        }
-        require_full = confirmed_ids.issubset(set(guest_to_table.keys()))
-
-        return self._rebuild_and_save_plan(
-            workspace=workspace,
-            plan=plan,
-            guest_to_table=guest_to_table,
-            locked_map=locked_map,
-            manual_guest_ids=manual_guest_ids,
-            changed_from_overrides=changed_from_overrides,
-            previous_assignments=assignments,
-            seat_index_overrides=seat_overrides,
-            require_full_assignment=require_full,
-            failure_prefix="Seat assignment leaves plan invalid",
-        )
+            return result
 
     @staticmethod
     def _assert_no_conflicts(
@@ -789,7 +1019,9 @@ class OptimizationService:
             }
         )
         saved_plan = self._repo.save_plan_and_assignments(
-            updated_plan, updated_assignments
+            updated_plan,
+            updated_assignments,
+            expected_revision=plan.revision,
         )
         return PlanDetailResponse(
             plan=saved_plan,
@@ -805,63 +1037,95 @@ class OptimizationService:
         request: LockAssignmentRequest,
     ) -> SeatAssignment:
         """Persistently lock or unlock a guest's seat assignment within a plan."""
-        workspace = self._repo.get_event_workspace(event_id)
-        if workspace is None:
-            raise NotFoundError(f"Event '{event_id}' not found")
+        with self._repo.transaction():
+            plan = self._repo.get_plan(event_id, plan_id, for_update=True)
+            workspace = self._repo.get_event_workspace(event_id)
+            if workspace is None:
+                raise NotFoundError(f"Event '{event_id}' not found")
+            if plan is None or plan.event_id != event_id:
+                raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
 
-        plan = self._repo.get_plan(event_id, plan_id)
-        if plan is None or plan.event_id != event_id:
-            raise NotFoundError(f"Plan '{plan_id}' not found for event '{event_id}'")
+            if (
+                request.expected_revision is not None
+                and plan.revision != request.expected_revision
+            ):
+                raise ConcurrencyConflictError(
+                    f"Plan '{plan_id}' was modified concurrently "
+                    f"(expected revision {request.expected_revision}, current revision {plan.revision})."
+                )
 
-        if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
-            raise DomainValidationError(
-                f"Cannot modify locks on plan '{plan_id}' with status '{plan.status.value}'."
+            if plan.status not in (PlanStatus.OPTIMAL, PlanStatus.FEASIBLE):
+                raise DomainValidationError(
+                    f"Cannot modify locks on plan '{plan_id}' with status '{plan.status.value}'."
+                )
+
+            guest = next((g for g in workspace.guests if g.guest_id == guest_id), None)
+            if guest is None:
+                raise NotFoundError(f"Guest '{guest_id}' not found in event '{event_id}'")
+            if guest.rsvp_status != RsvpStatus.CONFIRMED:
+                raise DomainValidationError(
+                    f"Cannot lock guest '{guest.name}' with RSVP status '{guest.rsvp_status.value}'."
+                )
+
+            assignment = self._repo.get_assignment(event_id, plan_id, guest_id)
+            if assignment is None:
+                raise NotFoundError(
+                    f"Guest '{guest_id}' has no seat assignment in plan '{plan_id}'"
+                )
+
+            table_by_id = {t.table_id: t for t in workspace.tables}
+            table = table_by_id.get(assignment.table_id)
+            table_label = table.label if table else assignment.table_id
+            lock_reason = f"Pinned to {table_label} by locked seating constraint."
+
+            reasons = [r for r in assignment.reasons if "locked seating constraint" not in r.lower()]
+            if request.is_locked:
+                reasons.insert(0, lock_reason)
+            elif not reasons:
+                reasons.append(f"Assigned to {table_label} with balanced table occupancy and zero conflicts.")
+
+            updated = assignment.model_copy(
+                update={"is_locked": request.is_locked, "reasons": reasons}
             )
-
-        guest = next((g for g in workspace.guests if g.guest_id == guest_id), None)
-        if guest is None:
-            raise NotFoundError(f"Guest '{guest_id}' not found in event '{event_id}'")
-        if guest.rsvp_status != RsvpStatus.CONFIRMED:
-            raise DomainValidationError(
-                f"Cannot lock guest '{guest.name}' with RSVP status '{guest.rsvp_status.value}'."
+            all_assignments = self._collect_all(
+                lambda c: self._repo.list_plan_assignments(
+                    event_id, plan_id, limit=500, cursor=c
+                )
             )
-
-        assignment = self._repo.get_assignment(event_id, plan_id, guest_id)
-        if assignment is None:
-            raise NotFoundError(
-                f"Guest '{guest_id}' has no seat assignment in plan '{plan_id}'"
+            updated_assignments = [
+                updated if a.guest_id == guest_id else a for a in all_assignments
+            ]
+            saved_plan = self._repo.save_plan_and_assignments(
+                plan.model_copy(
+                    update={
+                        "revision": plan.revision + 1,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                ),
+                updated_assignments,
+                expected_revision=plan.revision,
             )
-
-        table_by_id = {t.table_id: t for t in workspace.tables}
-        table = table_by_id.get(assignment.table_id)
-        table_label = table.label if table else assignment.table_id
-        lock_reason = f"Pinned to {table_label} by locked seating constraint."
-
-        reasons = [r for r in assignment.reasons if "locked seating constraint" not in r.lower()]
-        if request.is_locked:
-            reasons.insert(0, lock_reason)
-        elif not reasons:
-            reasons.append(f"Assigned to {table_label} with balanced table occupancy and zero conflicts.")
-
-        updated = assignment.model_copy(
-            update={"is_locked": request.is_locked, "reasons": reasons}
-        )
-        all_assignments = self._collect_all(
-            lambda c: self._repo.list_plan_assignments(
-                event_id, plan_id, limit=500, cursor=c
+            self._audit(
+                event_id=event_id,
+                entity_type="seat_assignment",
+                entity_id=f"{plan_id}:{guest_id}",
+                action="assignment.locked" if request.is_locked else "assignment.unlocked",
+                summary=(
+                    f"{'Locked' if request.is_locked else 'Unlocked'} '{guest.name}' "
+                    f"at '{table_label}' (plan v{saved_plan.version} rev {saved_plan.revision})"
+                ),
+                details={
+                    "plan_id": plan_id,
+                    "guest_id": guest_id,
+                    "table_id": assignment.table_id,
+                    "is_locked": request.is_locked,
+                    "revision": saved_plan.revision,
+                },
             )
-        )
-        updated_assignments = [
-            updated if a.guest_id == guest_id else a for a in all_assignments
-        ]
-        self._repo.save_plan_and_assignments(
-            plan.model_copy(
-                update={
-                    "revision": plan.revision + 1,
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            ),
-            updated_assignments,
+        self._notify(
+            event_id,
+            "assignment.updated",
+            {"plan_id": plan_id, "revision": saved_plan.revision},
         )
         return updated
 

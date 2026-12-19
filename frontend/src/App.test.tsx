@@ -105,7 +105,8 @@ describe("ShaadiSetu Dashboard", () => {
           service: "ShaadiSetu API",
           version: "0.1.0",
           environment: "local",
-          storage_backend: "memory",
+          storage_backend: "sqlite",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-17T11:00:00Z",
         });
@@ -178,7 +179,8 @@ describe("ShaadiSetu Dashboard", () => {
           service: "ShaadiSetu API",
           version: "0.1.0",
           environment: "local",
-          storage_backend: "memory",
+          storage_backend: "sqlite",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-17T11:00:00Z",
         });

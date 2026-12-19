@@ -489,6 +489,7 @@ describe("Phase 4 interactive venue floor plan", () => {
       target_table_id: TABLE_B,
       target_seat_index: 2,
       on_occupied: "swap",
+      expected_revision: 1,
     });
     expect(await screen.findByText("Chirag Verma reseated.")).toBeInTheDocument();
     expect(screen.getByText("Unassigned Guests (0)")).toBeInTheDocument();
