@@ -245,6 +245,51 @@ def recompute_objective_score(
     return float(obj)
 
 
+def _resolve_seat_indices(
+    *,
+    ordered_guests: list[Guest],
+    guest_to_table: dict[str, str],
+    table_by_id: dict[str, VenueTable],
+    seat_index_overrides: dict[str, int],
+) -> dict[str, int]:
+    """Map every seated guest to a unique, in-bounds chair index at their table.
+
+    Honoured overrides win the chair they ask for. An override that is out of
+    bounds for the table or collides with an already-pinned chair is dropped
+    rather than raising, so a stale client payload degrades to automatic packing
+    instead of failing the whole edit.
+    """
+    taken: dict[str, set[int]] = defaultdict(set)
+    resolved: dict[str, int] = {}
+
+    for guest in ordered_guests:
+        requested = seat_index_overrides.get(guest.guest_id)
+        if requested is None:
+            continue
+        tid = guest_to_table[guest.guest_id]
+        table = table_by_id.get(tid)
+        if table is None or requested < 0 or requested >= table.capacity:
+            continue
+        if requested in taken[tid]:
+            continue
+        taken[tid].add(requested)
+        resolved[guest.guest_id] = requested
+
+    next_free: dict[str, int] = defaultdict(int)
+    for guest in ordered_guests:
+        if guest.guest_id in resolved:
+            continue
+        tid = guest_to_table[guest.guest_id]
+        seat = next_free[tid]
+        while seat in taken[tid]:
+            seat += 1
+        taken[tid].add(seat)
+        next_free[tid] = seat + 1
+        resolved[guest.guest_id] = seat
+
+    return resolved
+
+
 def build_assignment_explanations(
     *,
     plan_id: str,
@@ -258,8 +303,18 @@ def build_assignment_explanations(
     weights: Optional[OptimizerWeights] = None,
     manual_guest_ids: Optional[set[str]] = None,
     changed_from_overrides: Optional[dict[str, Optional[str]]] = None,
+    seat_index_overrides: Optional[dict[str, int]] = None,
 ) -> tuple[list[SeatAssignment], int, SoftMetricsBreakdown]:
     """Build per-guest SeatAssignment records with verified reasons and penalties.
+
+    Confirmed guests missing from ``guest_to_table`` are simply left unseated, so
+    the interactive canvas can hold a partially assigned plan while an organizer
+    rearranges guests.
+
+    ``seat_index_overrides`` pins specific guests to specific chairs (chair-level
+    drag and drop). Pinned chairs are reserved first; every remaining guest is then
+    packed into the lowest free chair at their table in deterministic name order, so
+    a plan built without overrides is byte-identical to the pre-Phase-4 behaviour.
 
     Returns ``(assignments, churn_count, soft_metrics)``.
     """
@@ -270,12 +325,20 @@ def build_assignment_explanations(
     group_tables: dict[str, Counter[str]] = defaultdict(Counter)
     for guest in confirmed_guests:
         group_members[guest.group_id].append(guest)
-        assigned_tid = guest_to_table[guest.guest_id]
-        group_tables[guest.group_id][assigned_tid] += 1
+        assigned_tid = guest_to_table.get(guest.guest_id)
+        if assigned_tid is not None:
+            group_tables[guest.group_id][assigned_tid] += 1
 
-    seat_counters: Counter[str] = Counter()
     ordered_guests = sorted(
-        confirmed_guests, key=lambda g: (guest_to_table[g.guest_id], g.name, g.guest_id)
+        (g for g in confirmed_guests if g.guest_id in guest_to_table),
+        key=lambda g: (guest_to_table[g.guest_id], g.name, g.guest_id),
+    )
+
+    resolved_seats = _resolve_seat_indices(
+        ordered_guests=ordered_guests,
+        guest_to_table=guest_to_table,
+        table_by_id=table_by_id,
+        seat_index_overrides=seat_index_overrides or {},
     )
 
     assignments: list[SeatAssignment] = []
@@ -284,8 +347,7 @@ def build_assignment_explanations(
     for guest in ordered_guests:
         tid = guest_to_table[guest.guest_id]
         table = table_by_id[tid]
-        seat_index = seat_counters[tid]
-        seat_counters[tid] += 1
+        seat_index = resolved_seats[guest.guest_id]
 
         is_locked = guest.guest_id in locked_assignments
         is_manual = bool(manual_guest_ids and guest.guest_id in manual_guest_ids)

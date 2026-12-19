@@ -12,6 +12,7 @@ from app.models.domain import (
     PageResult,
     SeatAssignment,
     SeatingPlan,
+    VenueLayoutSnapshot,
     VenueTable,
 )
 
@@ -145,6 +146,30 @@ class EventRepository(ABC):
 
     @abstractmethod
     def upsert_assignment(self, assignment: SeatAssignment) -> SeatAssignment: ...
+
+    @abstractmethod
+    def delete_plan_assignments_for_table(
+        self, event_id: str, table_id: str
+    ) -> dict[str, int]: ...
+
+    # --- Venue Layout Snapshots ---
+    @abstractmethod
+    def save_layout_snapshot(
+        self, snapshot: VenueLayoutSnapshot
+    ) -> VenueLayoutSnapshot: ...
+
+    @abstractmethod
+    def get_layout_snapshot(
+        self, event_id: str, snapshot_id: str
+    ) -> Optional[VenueLayoutSnapshot]: ...
+
+    @abstractmethod
+    def list_layout_snapshots(
+        self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
+    ) -> PageResult[VenueLayoutSnapshot]: ...
+
+    @abstractmethod
+    def delete_layout_snapshot(self, event_id: str, snapshot_id: str) -> bool: ...
 
     # --- Aggregated Workspace ---
     @abstractmethod

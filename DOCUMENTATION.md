@@ -249,6 +249,8 @@ All checks below were executed after the final Phase 3B commit (`9c6503e`):
 
 ## 7. Known Scope Boundaries & Next Phase Readiness (Phase 4+)
 
+> **Update:** Phase 4 (the interactive visual seating editor) has since been implemented. See [PHASE4_CHANGES.md](PHASE4_CHANGES.md) for the full change list and verification results.
+
 The following were intentionally deferred beyond Phase 3B and remain out of scope until Phase 4+:
 - Interactive SVG / Canvas venue floor-plan editor (visual zone overlay, drag-and-drop tables and guests directly on `x`/`y` coordinates).
 - DynamoDB repository implementation (`DynamoDBRepository` implementing `EventRepository` in `backend/app/db/`), Lambda container image (`Dockerfile` + Mangum), API Gateway, and AWS Amplify deployment.

@@ -15,6 +15,7 @@ from app.models.domain import (
     PageResult,
     SeatAssignment,
     SeatingPlan,
+    VenueLayoutSnapshot,
     VenueTable,
 )
 
@@ -82,6 +83,7 @@ class InMemoryRepository(EventRepository):
         self._plans: dict[str, dict[str, SeatingPlan]] = defaultdict(dict)
         # Keyed by (event_id, plan_id) -> {guest_id: SeatAssignment}
         self._assignments: dict[tuple[str, str], dict[str, SeatAssignment]] = defaultdict(dict)
+        self._layout_snapshots: dict[str, dict[str, VenueLayoutSnapshot]] = defaultdict(dict)
 
     # --- Events ---
     def create_event(self, event: Event) -> Event:
@@ -375,6 +377,64 @@ class InMemoryRepository(EventRepository):
             bucket[assignment.guest_id] = stored
             plan.assignment_count = len(bucket)
             return stored.model_copy(deep=True)
+
+    def delete_plan_assignments_for_table(
+        self, event_id: str, table_id: str
+    ) -> dict[str, int]:
+        """Drop every seat assignment at ``table_id``; return removed counts per plan."""
+        removed: dict[str, int] = {}
+        with self._lock:
+            for (ev_id, plan_id), bucket in self._assignments.items():
+                if ev_id != event_id:
+                    continue
+                stale = [gid for gid, a in bucket.items() if a.table_id == table_id]
+                if not stale:
+                    continue
+                for gid in stale:
+                    del bucket[gid]
+                removed[plan_id] = len(stale)
+                plan = self._plans.get(event_id, {}).get(plan_id)
+                if plan is not None:
+                    plan.assignment_count = len(bucket)
+        return removed
+
+    # --- Venue Layout Snapshots ---
+    def save_layout_snapshot(self, snapshot: VenueLayoutSnapshot) -> VenueLayoutSnapshot:
+        with self._lock:
+            if snapshot.event_id not in self._events:
+                raise KeyError(f"Event '{snapshot.event_id}' not found")
+            stored = snapshot.model_copy(deep=True)
+            self._layout_snapshots[snapshot.event_id][snapshot.snapshot_id] = stored
+            return stored.model_copy(deep=True)
+
+    def get_layout_snapshot(
+        self, event_id: str, snapshot_id: str
+    ) -> Optional[VenueLayoutSnapshot]:
+        with self._lock:
+            snapshot = self._layout_snapshots.get(event_id, {}).get(snapshot_id)
+            return snapshot.model_copy(deep=True) if snapshot else None
+
+    def list_layout_snapshots(
+        self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
+    ) -> PageResult[VenueLayoutSnapshot]:
+        with self._lock:
+            ordered = [
+                s.model_copy(deep=True)
+                for s in sorted(
+                    self._layout_snapshots.get(event_id, {}).values(),
+                    key=lambda x: (x.created_at, x.snapshot_id),
+                    reverse=True,
+                )
+            ]
+            return _paginate(ordered, limit=limit, cursor=cursor)
+
+    def delete_layout_snapshot(self, event_id: str, snapshot_id: str) -> bool:
+        with self._lock:
+            snapshots = self._layout_snapshots.get(event_id)
+            if not snapshots or snapshot_id not in snapshots:
+                return False
+            del snapshots[snapshot_id]
+            return True
 
     # --- Aggregated Workspace ---
     def get_event_workspace(self, event_id: str) -> Optional[EventWorkspace]:

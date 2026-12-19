@@ -6,6 +6,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 from app.models.domain import (
+    MAX_CANVAS_COORD,
+    MIN_VENUE_DIMENSION,
     EntityId,
     Event,
     FiniteCoord,
@@ -14,6 +16,7 @@ from app.models.domain import (
     IsoDateStr,
     NonEmptyStr,
     OptionalCleanStr,
+    OptionalFiniteCoord,
     PlanStatus,
     PlanTrigger,
     RsvpStatus,
@@ -22,7 +25,10 @@ from app.models.domain import (
     SeatingPlanSummary,
     OptimizerWeights,
     Side,
+    TablePurpose,
     TableShape,
+    VenueFixture,
+    VenueLayoutSnapshot,
     VenueTable,
     VenueZone,
 )
@@ -50,16 +56,32 @@ class EventCreateRequest(BaseModel):
     date: IsoDateStr
     venue_name: NonEmptyStr
     zones: list[VenueZone] = Field(default_factory=list)
+    fixtures: list[VenueFixture] = Field(default_factory=list)
+    venue_width: FiniteCoord = Field(
+        default=1200.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    venue_height: FiniteCoord = Field(
+        default=820.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    grid_size: FiniteCoord = Field(default=10.0, ge=1.0, le=200.0)
 
 
 class EventUpdateRequest(BaseModel):
-    """Payload to partially update wedding event metadata or zones."""
+    """Payload to partially update wedding event metadata, zones, or canvas geometry."""
 
     name: Optional[NonEmptyStr] = None
     date: Optional[IsoDateStr] = None
     venue_name: Optional[NonEmptyStr] = None
     status: Optional[NonEmptyStr] = None
     zones: Optional[list[VenueZone]] = None
+    fixtures: Optional[list[VenueFixture]] = None
+    venue_width: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    venue_height: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    grid_size: Optional[FiniteCoord] = Field(default=None, ge=1.0, le=200.0)
 
 
 class EventListResponse(BaseModel):
@@ -149,8 +171,12 @@ class TableUpsertItem(BaseModel):
     label: NonEmptyStr
     capacity: int = Field(..., ge=1, le=24)
     shape: TableShape = TableShape.ROUND
-    x: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
-    y: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    x: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    y: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    width: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    height: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    rotation_deg: FiniteCoord = Field(default=0.0, ge=0.0, lt=360.0)
+    purpose: TablePurpose = TablePurpose.STANDARD
     zone_id: OptionalCleanStr = None
     is_wheelchair_accessible: bool = False
     is_warm_comfort: bool = True
@@ -171,8 +197,12 @@ class TableUpdateRequest(BaseModel):
     label: Optional[NonEmptyStr] = None
     capacity: Optional[int] = Field(default=None, ge=1, le=24)
     shape: Optional[TableShape] = None
-    x: Optional[FiniteCoord] = Field(default=None, ge=0.0, le=5000.0)
-    y: Optional[FiniteCoord] = Field(default=None, ge=0.0, le=5000.0)
+    x: Optional[FiniteCoord] = Field(default=None, ge=0.0, le=MAX_CANVAS_COORD)
+    y: Optional[FiniteCoord] = Field(default=None, ge=0.0, le=MAX_CANVAS_COORD)
+    width: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    height: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    rotation_deg: Optional[FiniteCoord] = Field(default=None, ge=0.0, lt=360.0)
+    purpose: Optional[TablePurpose] = None
     zone_id: OptionalCleanStr = None
     is_wheelchair_accessible: Optional[bool] = None
     is_warm_comfort: Optional[bool] = None
@@ -184,6 +214,110 @@ class TableListResponse(BaseModel):
     """Cursor-paginated list of venue tables."""
 
     items: list[VenueTable]
+    next_cursor: Optional[str] = None
+    limit: int
+
+
+class TableDeleteResponse(BaseModel):
+    """Result of removing a table from the venue floor plan."""
+
+    table_id: EntityId
+    deleted: bool
+    remaining_tables: int
+
+
+# --- Venue Layout (Phase 4 interactive canvas) API Schemas ---
+
+
+class LayoutIssue(BaseModel):
+    """Single geometric placement problem detected on the venue floor plan."""
+
+    code: NonEmptyStr
+    severity: Literal["error", "warning"] = "error"
+    message: NonEmptyStr
+    table_ids: list[str] = Field(default_factory=list)
+    fixture_ids: list[str] = Field(default_factory=list)
+    zone_ids: list[str] = Field(default_factory=list)
+
+
+class VenueLayoutResponse(BaseModel):
+    """Complete top-down floor plan: canvas size, zones, fixtures and table geometry."""
+
+    event_id: EntityId
+    venue_name: str
+    venue_width: float
+    venue_height: float
+    grid_size: float
+    zones: list[VenueZone] = Field(default_factory=list)
+    fixtures: list[VenueFixture] = Field(default_factory=list)
+    tables: list[VenueTable] = Field(default_factory=list)
+    issues: list[LayoutIssue] = Field(default_factory=list)
+
+
+class LayoutTableGeometryInput(BaseModel):
+    """Geometry-only update for one existing table during a layout save."""
+
+    table_id: EntityId
+    x: FiniteCoord = Field(..., ge=0.0, le=MAX_CANVAS_COORD)
+    y: FiniteCoord = Field(..., ge=0.0, le=MAX_CANVAS_COORD)
+    width: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    height: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    rotation_deg: Optional[FiniteCoord] = Field(default=None, ge=0.0, lt=360.0)
+    shape: Optional[TableShape] = None
+    purpose: Optional[TablePurpose] = None
+    zone_id: OptionalCleanStr = None
+
+
+class VenueLayoutPutRequest(BaseModel):
+    """Atomically persist canvas dimensions, zones, fixtures and table geometry."""
+
+    venue_width: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    venue_height: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    grid_size: Optional[FiniteCoord] = Field(default=None, ge=1.0, le=200.0)
+    zones: Optional[list[VenueZone]] = None
+    fixtures: Optional[list[VenueFixture]] = None
+    tables: Optional[list[LayoutTableGeometryInput]] = None
+    enforce_validation: bool = True
+
+
+class VenueLayoutValidateRequest(BaseModel):
+    """Dry-run geometry check for a prospective floor plan without persisting it."""
+
+    venue_width: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    venue_height: Optional[FiniteCoord] = Field(
+        default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
+    )
+    zones: Optional[list[VenueZone]] = None
+    fixtures: Optional[list[VenueFixture]] = None
+    tables: Optional[list[LayoutTableGeometryInput]] = None
+
+
+class LayoutValidationResponse(BaseModel):
+    """Result of a floor-plan geometry validation pass."""
+
+    is_valid: bool
+    error_count: int
+    warning_count: int
+    issues: list[LayoutIssue] = Field(default_factory=list)
+
+
+class LayoutSnapshotCreateRequest(BaseModel):
+    """Save the event's current floor plan under a restorable name."""
+
+    name: NonEmptyStr
+    description: OptionalCleanStr = None
+
+
+class LayoutSnapshotListResponse(BaseModel):
+    """Cursor-paginated list of saved venue layout snapshots."""
+
+    items: list[VenueLayoutSnapshot]
     next_cursor: Optional[str] = None
     limit: int
 
@@ -298,6 +432,22 @@ class MoveGuestRequest(BaseModel):
 
     guest_id: EntityId
     target_table_id: EntityId
+    lock_after_move: Optional[bool] = None
+
+
+class AssignSeatRequest(BaseModel):
+    """Chair-level drag-and-drop assignment issued by the interactive venue canvas.
+
+    ``target_table_id = None`` unseats the guest (they return to the unassigned
+    panel). ``target_seat_index = None`` places the guest in the lowest free chair
+    at the target table. When the requested chair is taken, ``on_occupied`` decides
+    whether the two guests swap chairs or the request is rejected.
+    """
+
+    guest_id: EntityId
+    target_table_id: Optional[EntityId] = None
+    target_seat_index: Optional[int] = Field(default=None, ge=0, le=23)
+    on_occupied: Literal["swap", "reject"] = "swap"
     lock_after_move: Optional[bool] = None
 
 

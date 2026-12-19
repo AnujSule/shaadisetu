@@ -8,6 +8,7 @@ from app.api.v1.deps import get_optimization_service
 from app.config import Settings, get_settings
 from app.models.api import (
     ActivatePlanResponse,
+    AssignSeatRequest,
     LockAssignmentRequest,
     MoveGuestRequest,
     OptimizePlanRequest,
@@ -78,6 +79,17 @@ def move_guest_in_plan(
 ) -> PlanDetailResponse:
     """Manually move a confirmed guest to another table with full backend validation."""
     return service.move_guest(event_id, plan_id, payload)
+
+
+@router.patch("/plans/{plan_id}/seat", response_model=PlanDetailResponse)
+def assign_guest_seat(
+    event_id: EntityId,
+    plan_id: EntityId,
+    payload: AssignSeatRequest,
+    service: OptimizationService = Depends(get_optimization_service),
+) -> PlanDetailResponse:
+    """Chair-level drag-and-drop assignment, swap, or unseat from the venue canvas."""
+    return service.assign_seat(event_id, plan_id, payload)
 
 
 @router.patch(

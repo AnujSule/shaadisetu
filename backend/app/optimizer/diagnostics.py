@@ -232,8 +232,15 @@ def validate_solution(
     conflicts: list[GuestConflict],
     locked_assignments: dict[str, str],
     assignments: list[SeatAssignment],
+    require_full_assignment: bool = True,
 ) -> list[DiagnosticItem]:
-    """Independently verify all 7 hard constraints against extracted assignments."""
+    """Independently verify all 7 hard constraints against extracted assignments.
+
+    ``require_full_assignment`` stays ``True`` for solver output and plan activation,
+    where every confirmed guest must hold a seat. The interactive canvas passes
+    ``False`` while an organizer is rearranging guests, so a plan may temporarily
+    hold unseated confirmed guests without every other constraint being skipped.
+    """
     violations: list[DiagnosticItem] = []
 
     guest_by_id = {g.guest_id: g for g in all_guests}
@@ -363,7 +370,7 @@ def validate_solution(
             )
 
     missing_confirmed = confirmed_ids - set(assigned_by_guest.keys())
-    if missing_confirmed:
+    if missing_confirmed and require_full_assignment:
         violations.append(
             DiagnosticItem(
                 code="VALIDATION_UNASSIGNED_CONFIRMED_GUESTS",

@@ -1,5 +1,6 @@
 import type {
   ActivatePlanResponse,
+  AssignSeatRequest,
   ConflictCreateInput,
   Event,
   EventCreateInput,
@@ -11,6 +12,7 @@ import type {
   GuestQueryParams,
   GuestUpdateInput,
   HealthResponse,
+  LayoutValidationResponse,
   MoveGuestRequest,
   OptimizePlanRequest,
   OptimizePlanResponse,
@@ -20,7 +22,12 @@ import type {
   SeatAssignment,
   SeatingPlan,
   SeedDemoResponse,
+  TableDeleteResponse,
   TableUpsertInput,
+  VenueLayout,
+  VenueLayoutPutRequest,
+  VenueLayoutSnapshot,
+  VenueLayoutValidateRequest,
   VenueTable,
 } from "../types/domain";
 
@@ -287,5 +294,92 @@ export function comparePlans(
   const qs = params.toString();
   return apiFetch<PlanComparisonResponse>(
     `/api/v1/events/${eventId}/plans/${candidatePlanId}/compare${qs ? `?${qs}` : ""}`
+  );
+}
+
+// --- Phase 4: venue floor-plan layout & chair-level seating ---
+
+export function deleteTable(
+  eventId: string,
+  tableId: string
+): Promise<TableDeleteResponse> {
+  return apiFetch<TableDeleteResponse>(
+    `/api/v1/events/${eventId}/tables/${tableId}`,
+    { method: "DELETE" }
+  );
+}
+
+export function getVenueLayout(eventId: string): Promise<VenueLayout> {
+  return apiFetch<VenueLayout>(`/api/v1/events/${eventId}/layout`);
+}
+
+export function putVenueLayout(
+  eventId: string,
+  payload: VenueLayoutPutRequest
+): Promise<VenueLayout> {
+  return apiFetch<VenueLayout>(`/api/v1/events/${eventId}/layout`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function validateVenueLayout(
+  eventId: string,
+  payload: VenueLayoutValidateRequest
+): Promise<LayoutValidationResponse> {
+  return apiFetch<LayoutValidationResponse>(
+    `/api/v1/events/${eventId}/layout/validate`,
+    { method: "POST", body: JSON.stringify(payload) }
+  );
+}
+
+export function listLayoutSnapshots(
+  eventId: string,
+  limit = 50
+): Promise<PaginatedResponse<VenueLayoutSnapshot>> {
+  return apiFetch<PaginatedResponse<VenueLayoutSnapshot>>(
+    `/api/v1/events/${eventId}/layout/snapshots?limit=${limit}`
+  );
+}
+
+export function createLayoutSnapshot(
+  eventId: string,
+  name: string,
+  description?: string | null
+): Promise<VenueLayoutSnapshot> {
+  return apiFetch<VenueLayoutSnapshot>(
+    `/api/v1/events/${eventId}/layout/snapshots`,
+    { method: "POST", body: JSON.stringify({ name, description: description ?? null }) }
+  );
+}
+
+export function restoreLayoutSnapshot(
+  eventId: string,
+  snapshotId: string
+): Promise<VenueLayout> {
+  return apiFetch<VenueLayout>(
+    `/api/v1/events/${eventId}/layout/snapshots/${snapshotId}/restore`,
+    { method: "POST" }
+  );
+}
+
+export function deleteLayoutSnapshot(
+  eventId: string,
+  snapshotId: string
+): Promise<void> {
+  return apiFetch<void>(
+    `/api/v1/events/${eventId}/layout/snapshots/${snapshotId}`,
+    { method: "DELETE" }
+  );
+}
+
+export function assignSeat(
+  eventId: string,
+  planId: string,
+  payload: AssignSeatRequest
+): Promise<PlanDetailResponse> {
+  return apiFetch<PlanDetailResponse>(
+    `/api/v1/events/${eventId}/plans/${planId}/seat`,
+    { method: "PATCH", body: JSON.stringify(payload) }
   );
 }

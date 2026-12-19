@@ -9,11 +9,14 @@ from app.db.base import EventRepository
 from app.models.api import SeedDemoResponse
 from app.models.domain import (
     Event,
+    FixtureKind,
     Guest,
     GuestConflict,
     RsvpStatus,
     Side,
+    TablePurpose,
     TableShape,
+    VenueFixture,
     VenueTable,
     VenueZone,
 )
@@ -21,6 +24,12 @@ from app.services.exceptions import NotFoundError
 
 DEMO_NAMESPACE = uuid.UUID("7f3d5c20-8a11-4d4a-9b2a-1e9c4f202612")
 DEFAULT_DEMO_SEED = 42
+
+# Top-down canvas extent of the demo venue, in centimetres.
+DEMO_VENUE_WIDTH = 2200.0
+DEMO_VENUE_HEIGHT = 1500.0
+DEMO_GRID_SIZE = 10.0
+_WALL = 12.0
 
 
 def get_demo_event_id(seed: int = DEFAULT_DEMO_SEED) -> str:
@@ -177,7 +186,7 @@ _CONFLICT_REASONS: tuple[str, ...] = (
 
 
 def build_demo_zones() -> list[VenueZone]:
-    """Build 5 realistic wedding banquet floor-plan zones."""
+    """Build 5 realistic wedding banquet floor-plan zones on the 2200 x 1500 canvas."""
     return [
         VenueZone(
             zone_id="zone_mandap_front",
@@ -186,10 +195,10 @@ def build_demo_zones() -> list[VenueZone]:
             near_draught=False,
             near_stage=True,
             is_accessible_route=True,
-            x=60.0,
-            y=60.0,
-            width=480.0,
-            height=220.0,
+            x=70.0,
+            y=280.0,
+            width=960.0,
+            height=300.0,
         ),
         VenueZone(
             zone_id="zone_royal_aisle",
@@ -198,10 +207,10 @@ def build_demo_zones() -> list[VenueZone]:
             near_draught=False,
             near_stage=False,
             is_accessible_route=True,
-            x=60.0,
-            y=300.0,
-            width=480.0,
-            height=240.0,
+            x=70.0,
+            y=600.0,
+            width=960.0,
+            height=330.0,
         ),
         VenueZone(
             zone_id="zone_grand_courtyard",
@@ -210,10 +219,10 @@ def build_demo_zones() -> list[VenueZone]:
             near_draught=False,
             near_stage=False,
             is_accessible_route=True,
-            x=570.0,
-            y=60.0,
-            width=560.0,
-            height=480.0,
+            x=1080.0,
+            y=270.0,
+            width=800.0,
+            height=680.0,
         ),
         VenueZone(
             zone_id="zone_garden_pavilion",
@@ -222,10 +231,10 @@ def build_demo_zones() -> list[VenueZone]:
             near_draught=True,
             near_stage=False,
             is_accessible_route=False,
-            x=60.0,
-            y=570.0,
+            x=70.0,
+            y=1000.0,
             width=620.0,
-            height=190.0,
+            height=330.0,
         ),
         VenueZone(
             zone_id="zone_terrace_lounge",
@@ -234,16 +243,195 @@ def build_demo_zones() -> list[VenueZone]:
             near_draught=True,
             near_stage=False,
             is_accessible_route=True,
-            x=710.0,
-            y=570.0,
+            x=720.0,
+            y=1000.0,
+            width=400.0,
+            height=330.0,
+        ),
+    ]
+
+
+def build_demo_fixtures() -> list[VenueFixture]:
+    """Build the non-seating venue elements rendered on the top-down floor plan.
+
+    Every fixture is blocking, and the demo table grids are laid out to leave all of
+    them clear, so a freshly seeded wedding opens on the canvas with zero placement
+    errors.
+    """
+    return [
+        VenueFixture(
+            fixture_id="wall_north",
+            kind=FixtureKind.WALL,
+            label="North Wall",
+            x=0.0,
+            y=0.0,
+            width=DEMO_VENUE_WIDTH,
+            height=_WALL,
+        ),
+        VenueFixture(
+            fixture_id="wall_south",
+            kind=FixtureKind.WALL,
+            label="South Wall",
+            x=0.0,
+            y=DEMO_VENUE_HEIGHT - _WALL,
+            width=DEMO_VENUE_WIDTH,
+            height=_WALL,
+        ),
+        VenueFixture(
+            fixture_id="wall_west",
+            kind=FixtureKind.WALL,
+            label="West Wall",
+            x=0.0,
+            y=0.0,
+            width=_WALL,
+            height=DEMO_VENUE_HEIGHT,
+        ),
+        VenueFixture(
+            fixture_id="wall_east",
+            kind=FixtureKind.WALL,
+            label="East Wall",
+            x=DEMO_VENUE_WIDTH - _WALL,
+            y=0.0,
+            width=_WALL,
+            height=DEMO_VENUE_HEIGHT,
+        ),
+        VenueFixture(
+            fixture_id="mandap",
+            kind=FixtureKind.MANDAP,
+            label="Mandap & Wedding Stage",
+            x=860.0,
+            y=40.0,
+            width=480.0,
+            height=180.0,
+            notes="Raised platform for the ceremony",
+        ),
+        VenueFixture(
+            fixture_id="dj_booth",
+            kind=FixtureKind.DJ_BOOTH,
+            label="DJ & Sound",
+            x=1700.0,
+            y=60.0,
+            width=220.0,
+            height=120.0,
+        ),
+        VenueFixture(
+            fixture_id="gift_table",
+            kind=FixtureKind.GIFT_TABLE,
+            label="Shagun & Gifts",
+            x=240.0,
+            y=60.0,
+            width=180.0,
+            height=80.0,
+        ),
+        VenueFixture(
+            fixture_id="dance_floor",
+            kind=FixtureKind.DANCE_FLOOR,
+            label="Sangeet Dance Floor",
+            x=1180.0,
+            y=990.0,
             width=420.0,
-            height=190.0,
+            height=250.0,
+        ),
+        VenueFixture(
+            fixture_id="buffet_main",
+            kind=FixtureKind.BUFFET,
+            label="Main Buffet Counters",
+            x=1920.0,
+            y=300.0,
+            width=220.0,
+            height=400.0,
+        ),
+        VenueFixture(
+            fixture_id="bar_mocktail",
+            kind=FixtureKind.BAR,
+            label="Mocktail Bar",
+            x=1920.0,
+            y=760.0,
+            width=220.0,
+            height=180.0,
+        ),
+        VenueFixture(
+            fixture_id="restrooms",
+            kind=FixtureKind.RESTROOM,
+            label="Restrooms",
+            x=1920.0,
+            y=1000.0,
+            width=220.0,
+            height=200.0,
+        ),
+        VenueFixture(
+            fixture_id="main_aisle",
+            kind=FixtureKind.PATHWAY,
+            label="Central Processional Aisle",
+            x=1035.0,
+            y=250.0,
+            width=40.0,
+            height=700.0,
+            notes="Keep clear for the baraat procession",
+        ),
+        VenueFixture(
+            fixture_id="entrance_main",
+            kind=FixtureKind.ENTRANCE,
+            label="Main Entrance",
+            x=1700.0,
+            y=1380.0,
+            width=240.0,
+            height=50.0,
+        ),
+        VenueFixture(
+            fixture_id="exit_garden",
+            kind=FixtureKind.EXIT,
+            label="Garden Fire Exit",
+            x=60.0,
+            y=1380.0,
+            width=200.0,
+            height=50.0,
+        ),
+        VenueFixture(
+            fixture_id="pillar_ne",
+            kind=FixtureKind.PILLAR,
+            label="Pillar NE",
+            x=1840.0,
+            y=300.0,
+            width=60.0,
+            height=60.0,
+        ),
+        VenueFixture(
+            fixture_id="pillar_e",
+            kind=FixtureKind.PILLAR,
+            label="Pillar E",
+            x=1840.0,
+            y=560.0,
+            width=60.0,
+            height=60.0,
+        ),
+        VenueFixture(
+            fixture_id="pillar_se",
+            kind=FixtureKind.PILLAR,
+            label="Pillar SE",
+            x=1840.0,
+            y=820.0,
+            width=60.0,
+            height=60.0,
+        ),
+        VenueFixture(
+            fixture_id="pillar_s",
+            kind=FixtureKind.PILLAR,
+            label="Pillar S",
+            x=1840.0,
+            y=1080.0,
+            width=60.0,
+            height=60.0,
         ),
     ]
 
 
 def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[VenueTable]:
-    """Generate 44 deterministic banquet tables (total 440 seats)."""
+    """Generate 44 deterministic banquet tables (total 440 seats) on the venue canvas.
+
+    Grid pitches leave real circulation space between table footprints and keep every
+    table clear of the walls, mandap, dance floor, buffet, bar and processional aisle.
+    """
     tables: list[VenueTable] = []
     idx = 1
 
@@ -263,6 +451,7 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
         draught_free: bool,
         vip_priority: int,
         prefix: str,
+        purpose: TablePurpose = TablePurpose.STANDARD,
     ) -> None:
         nonlocal idx
         for i in range(count):
@@ -277,6 +466,7 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
                     shape=shape,
                     x=start_x + col * step_x,
                     y=start_y + row * step_y,
+                    purpose=purpose,
                     zone_id=zone_id,
                     is_wheelchair_accessible=accessible,
                     is_warm_comfort=warm,
@@ -286,14 +476,14 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
             )
             idx += 1
 
-    # 8 Mandap Front VIP tables (4 rect head tables + 4 round VIP tables, 4 accessible)
+    # 8 Mandap Front VIP rectangular head tables (4 cols x 2 rows, all accessible)
     add_grid(
         count=8,
         cols=4,
-        start_x=110.0,
-        start_y=115.0,
-        step_x=110.0,
-        step_y=95.0,
+        start_x=190.0,
+        start_y=350.0,
+        step_x=240.0,
+        step_y=150.0,
         zone_id="zone_mandap_front",
         shape=TableShape.RECT,
         capacity=10,
@@ -302,16 +492,17 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
         draught_free=True,
         vip_priority=8,
         prefix="VIP",
+        purpose=TablePurpose.VIP,
     )
 
-    # 10 Royal Aisle wheelchair-accessible warm tables
+    # 10 Royal Aisle wheelchair-accessible warm tables (5 cols x 2 rows)
     add_grid(
         count=10,
         cols=5,
-        start_x=105.0,
-        start_y=350.0,
-        step_x=95.0,
-        step_y=105.0,
+        start_x=180.0,
+        start_y=680.0,
+        step_x=190.0,
+        step_y=170.0,
         zone_id="zone_royal_aisle",
         shape=TableShape.ROUND,
         capacity=10,
@@ -320,16 +511,17 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
         draught_free=True,
         vip_priority=5,
         prefix="AISLE",
+        purpose=TablePurpose.ELDERS,
     )
 
-    # 16 Grand Courtyard center tables
+    # 16 Grand Courtyard center tables (4 cols x 4 rows)
     add_grid(
         count=16,
         cols=4,
-        start_x=635.0,
-        start_y=115.0,
-        step_x=125.0,
-        step_y=110.0,
+        start_x=1180.0,
+        start_y=350.0,
+        step_x=190.0,
+        step_y=170.0,
         zone_id="zone_grand_courtyard",
         shape=TableShape.ROUND,
         capacity=10,
@@ -340,14 +532,14 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
         prefix="HALL",
     )
 
-    # 6 Garden Pavilion breezy tables
+    # 6 Garden Pavilion breezy tables (3 cols x 2 rows)
     add_grid(
         count=6,
-        cols=6,
-        start_x=110.0,
-        start_y=655.0,
-        step_x=95.0,
-        step_y=85.0,
+        cols=3,
+        start_x=180.0,
+        start_y=1080.0,
+        step_x=190.0,
+        step_y=170.0,
         zone_id="zone_garden_pavilion",
         shape=TableShape.ROUND,
         capacity=10,
@@ -356,16 +548,17 @@ def build_demo_tables(event_id: str, seed: int = DEFAULT_DEMO_SEED) -> list[Venu
         draught_free=False,
         vip_priority=1,
         prefix="GARDEN",
+        purpose=TablePurpose.FAMILY,
     )
 
-    # 4 Terrace Lounge tables
+    # 4 Terrace Lounge tables (2 cols x 2 rows)
     add_grid(
         count=4,
-        cols=4,
-        start_x=760.0,
-        start_y=655.0,
-        step_x=95.0,
-        step_y=85.0,
+        cols=2,
+        start_x=800.0,
+        start_y=1080.0,
+        step_x=190.0,
+        step_y=170.0,
         zone_id="zone_terrace_lounge",
         shape=TableShape.ROUND,
         capacity=10,
@@ -484,6 +677,7 @@ def seed_demo_wedding(
       (replacing its tables, guests, and conflicts with deterministic IDs).
     """
     zones = build_demo_zones()
+    fixtures = build_demo_fixtures()
 
     if event_id is None:
         target_event_id = get_demo_event_id(seed=seed)
@@ -509,6 +703,10 @@ def seed_demo_wedding(
                 venue_name="Rambagh Palace Courtyard & Mandap Hall",
                 status="planning",
                 zones=zones,
+                fixtures=fixtures,
+                venue_width=DEMO_VENUE_WIDTH,
+                venue_height=DEMO_VENUE_HEIGHT,
+                grid_size=DEMO_GRID_SIZE,
             )
         )
         created = True
@@ -517,7 +715,17 @@ def seed_demo_wedding(
         if existing_event is None:
             raise NotFoundError(f"Event '{event_id}' not found")
         if not existing_event.zones:
-            existing_event = repo.update_event(existing_event.model_copy(update={"zones": zones}))
+            existing_event = repo.update_event(
+                existing_event.model_copy(
+                    update={
+                        "zones": zones,
+                        "fixtures": fixtures,
+                        "venue_width": DEMO_VENUE_WIDTH,
+                        "venue_height": DEMO_VENUE_HEIGHT,
+                        "grid_size": DEMO_GRID_SIZE,
+                    }
+                )
+            )
         target_event_id = event_id
         event = existing_event
         created = False
