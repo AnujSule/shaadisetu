@@ -2,7 +2,33 @@ export type Side = "bride" | "groom" | "mutual";
 
 export type RsvpStatus = "confirmed" | "pending" | "late_rsvp" | "declined";
 
-export type TableShape = "round" | "rect";
+export type TableShape = "round" | "rect" | "square" | "oval";
+
+export type TablePurpose =
+  | "standard"
+  | "head"
+  | "sweetheart"
+  | "vip"
+  | "family"
+  | "kids"
+  | "elders"
+  | "staff";
+
+export type FixtureKind =
+  | "wall"
+  | "entrance"
+  | "exit"
+  | "stage"
+  | "mandap"
+  | "dance_floor"
+  | "buffet"
+  | "bar"
+  | "pathway"
+  | "pillar"
+  | "restroom"
+  | "gift_table"
+  | "dj_booth"
+  | "obstacle";
 
 export type PlanTrigger = "initial" | "late_rsvp" | "manual_edit";
 
@@ -26,6 +52,19 @@ export interface VenueZone {
   height: number;
 }
 
+export interface VenueFixture {
+  fixture_id: string;
+  kind: FixtureKind;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation_deg: number;
+  is_blocking: boolean;
+  notes: string | null;
+}
+
 export interface Event {
   event_id: string;
   name: string;
@@ -34,6 +73,10 @@ export interface Event {
   status: string;
   active_plan_id: string | null;
   zones: VenueZone[];
+  fixtures: VenueFixture[];
+  venue_width: number;
+  venue_height: number;
+  grid_size: number;
   created_at: string;
 }
 
@@ -45,6 +88,10 @@ export interface VenueTable {
   shape: TableShape;
   x: number;
   y: number;
+  width: number;
+  height: number;
+  rotation_deg: number;
+  purpose: TablePurpose;
   zone_id: string | null;
   is_wheelchair_accessible: boolean;
   is_warm_comfort: boolean;
@@ -216,6 +263,11 @@ export interface EventUpdateInput {
   date?: string;
   venue_name?: string;
   status?: string;
+  zones?: VenueZone[];
+  fixtures?: VenueFixture[];
+  venue_width?: number;
+  venue_height?: number;
+  grid_size?: number;
 }
 
 export interface GuestCreateInput {
@@ -261,6 +313,10 @@ export interface TableUpsertInput {
   shape: TableShape;
   x: number;
   y: number;
+  width?: number | null;
+  height?: number | null;
+  rotation_deg?: number;
+  purpose?: TablePurpose;
   zone_id?: string | null;
   is_wheelchair_accessible: boolean;
   is_warm_comfort: boolean;
@@ -355,4 +411,92 @@ export interface PlanComparisonResponse {
   removed_or_unconfirmed_guests: GuestAssignmentDiffItem[];
   unassigned_confirmed_guests: GuestAssignmentDiffItem[];
   table_occupancy_deltas: TableOccupancyDelta[];
+}
+
+// --- Phase 4: interactive venue canvas ---
+
+export interface LayoutIssue {
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  table_ids: string[];
+  fixture_ids: string[];
+  zone_ids: string[];
+}
+
+export interface VenueLayout {
+  event_id: string;
+  venue_name: string;
+  venue_width: number;
+  venue_height: number;
+  grid_size: number;
+  zones: VenueZone[];
+  fixtures: VenueFixture[];
+  tables: VenueTable[];
+  issues: LayoutIssue[];
+}
+
+export interface LayoutTableGeometryInput {
+  table_id: string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  rotation_deg?: number;
+  shape?: TableShape;
+  purpose?: TablePurpose;
+  zone_id?: string | null;
+}
+
+export interface VenueLayoutPutRequest {
+  venue_width?: number;
+  venue_height?: number;
+  grid_size?: number;
+  zones?: VenueZone[];
+  fixtures?: VenueFixture[];
+  tables?: LayoutTableGeometryInput[];
+  enforce_validation?: boolean;
+}
+
+export interface VenueLayoutValidateRequest {
+  venue_width?: number;
+  venue_height?: number;
+  zones?: VenueZone[];
+  fixtures?: VenueFixture[];
+  tables?: LayoutTableGeometryInput[];
+}
+
+export interface LayoutValidationResponse {
+  is_valid: boolean;
+  error_count: number;
+  warning_count: number;
+  issues: LayoutIssue[];
+}
+
+export interface VenueLayoutSnapshot {
+  snapshot_id: string;
+  event_id: string;
+  name: string;
+  description: string | null;
+  venue_width: number;
+  venue_height: number;
+  grid_size: number;
+  zones: VenueZone[];
+  fixtures: VenueFixture[];
+  tables: VenueTable[];
+  created_at: string;
+}
+
+export interface AssignSeatRequest {
+  guest_id: string;
+  target_table_id?: string | null;
+  target_seat_index?: number | null;
+  on_occupied?: "swap" | "reject";
+  lock_after_move?: boolean | null;
+}
+
+export interface TableDeleteResponse {
+  table_id: string;
+  deleted: boolean;
+  remaining_tables: number;
 }

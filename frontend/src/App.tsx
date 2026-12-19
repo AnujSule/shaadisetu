@@ -14,6 +14,7 @@ import {
   updateGuest,
   updateTable,
 } from "./api/client";
+import { FloorPlanTab } from "./components/canvas/FloorPlanTab";
 import { ConflictsPanel } from "./components/ConflictsPanel";
 import { EventModal } from "./components/EventModal";
 import { GuestModal } from "./components/GuestModal";
@@ -33,7 +34,7 @@ import type {
   TableUpsertInput,
 } from "./types/domain";
 
-type WorkspaceTab = "guests" | "tables" | "conflicts" | "seating";
+type WorkspaceTab = "guests" | "tables" | "conflicts" | "seating" | "floorplan";
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -361,6 +362,17 @@ export function App() {
                   Seating Plan
                   {workspace.event.active_plan_id ? " · Active" : ""}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("floorplan")}
+                  className={`border-b-2 pb-3 text-sm font-semibold transition-colors ${
+                    activeTab === "floorplan"
+                      ? "border-[#6D1D3A] text-[#6D1D3A]"
+                      : "border-transparent text-[#6B544F] hover:text-[#2B1D1B]"
+                  }`}
+                >
+                  Floor Plan
+                </button>
               </nav>
             </div>
 
@@ -395,6 +407,14 @@ export function App() {
 
             {activeTab === "seating" && (
               <SeatingPlanTab
+                workspace={workspace}
+                onWorkspaceUpdated={refreshActiveWorkspace}
+              />
+            )}
+
+            {activeTab === "floorplan" && (
+              <FloorPlanTab
+                key={workspace.event.event_id}
                 workspace={workspace}
                 onWorkspaceUpdated={refreshActiveWorkspace}
               />

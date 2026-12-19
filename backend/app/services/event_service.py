@@ -12,8 +12,14 @@ from app.models.api import (
     EventWorkspaceResponse,
     GuestCreateRequest,
     GuestUpdateRequest,
+    LayoutSnapshotCreateRequest,
+    LayoutValidationResponse,
+    TableDeleteResponse,
     TablesPutRequest,
     TableUpdateRequest,
+    VenueLayoutPutRequest,
+    VenueLayoutResponse,
+    VenueLayoutValidateRequest,
 )
 from app.models.domain import (
     Event,
@@ -22,9 +28,11 @@ from app.models.domain import (
     GuestFilter,
     PageResult,
     RsvpStatus,
+    VenueLayoutSnapshot,
     VenueTable,
 )
 from app.services.exceptions import ConflictError, DomainValidationError, NotFoundError
+from app.services.layout_geometry import validate_layout
 
 
 def compute_event_summary(
@@ -71,6 +79,10 @@ class EventService:
             date=payload.date,
             venue_name=payload.venue_name,
             zones=payload.zones,
+            fixtures=payload.fixtures,
+            venue_width=payload.venue_width,
+            venue_height=payload.venue_height,
+            grid_size=payload.grid_size,
         )
         return self._repo.create_event(event)
 
@@ -83,6 +95,11 @@ class EventService:
     def update_event(self, event_id: str, payload: EventUpdateRequest) -> Event:
         event = self._require_event(event_id)
         updates = payload.model_dump(exclude_unset=True)
+        # Keep structured fields as model instances so model_copy stores typed values.
+        if "zones" in updates and payload.zones is not None:
+            updates["zones"] = payload.zones
+        if "fixtures" in updates and payload.fixtures is not None:
+            updates["fixtures"] = payload.fixtures
 
         if "zones" in updates and updates["zones"] is not None:
             new_zone_ids = {z.zone_id for z in payload.zones or []}
@@ -98,6 +115,11 @@ class EventService:
                 )
 
         updated = event.model_copy(update=updates)
+        try:
+            # model_copy skips validators, so re-run them (duplicate zone/fixture ids).
+            updated = Event.model_validate(updated.model_dump())
+        except ValueError as exc:
+            raise DomainValidationError(str(exc)) from exc
         return self._repo.update_event(updated)
 
     def get_workspace(self, event_id: str) -> EventWorkspaceResponse:
@@ -158,6 +180,10 @@ class EventService:
                     shape=item.shape,
                     x=item.x,
                     y=item.y,
+                    width=item.width,
+                    height=item.height,
+                    rotation_deg=item.rotation_deg,
+                    purpose=item.purpose,
                     zone_id=item.zone_id,
                     is_wheelchair_accessible=item.is_wheelchair_accessible,
                     is_warm_comfort=item.is_warm_comfort,
@@ -200,7 +226,51 @@ class EventService:
                     raise ConflictError(f"Table label '{updates['label']}' already exists")
 
         updated = existing.model_copy(update=updates)
+        try:
+            # Re-run validators so a shape change refills a cleared footprint.
+            updated = VenueTable.model_validate(updated.model_dump())
+        except ValueError as exc:
+            raise DomainValidationError(str(exc)) from exc
         return self._repo.upsert_table(updated)
+
+    def delete_table(self, event_id: str, table_id: str) -> TableDeleteResponse:
+        """Remove a table from the floor plan, refusing while guests are seated at it.
+
+        Seat assignments are plan state the optimizer and its metrics depend on, so a
+        table that still holds guests in any persisted plan cannot be deleted: the
+        organizer must move or unseat those guests on the canvas first.
+        """
+        self._require_event(event_id)
+        existing = self._repo.get_table(event_id, table_id)
+        if existing is None:
+            raise NotFoundError(f"Table '{table_id}' not found in event '{event_id}'")
+
+        plans = self._collect_all(
+            lambda c: self._repo.list_plans(event_id, limit=500, cursor=c)
+        )
+        blocking: list[str] = []
+        for plan in plans:
+            assignments = self._collect_all(
+                lambda c, pid=plan.plan_id: self._repo.list_plan_assignments(
+                    event_id, pid, limit=500, cursor=c
+                )
+            )
+            seated = sum(1 for a in assignments if a.table_id == table_id)
+            if seated:
+                blocking.append(f"v{plan.version} ({seated} guest(s))")
+        if blocking:
+            raise ConflictError(
+                f"Table '{existing.label}' still holds seated guests in "
+                f"{', '.join(blocking)}. Move or unseat them before deleting the table."
+            )
+
+        deleted = self._repo.delete_table(event_id, table_id)
+        remaining = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+        return TableDeleteResponse(
+            table_id=table_id, deleted=deleted, remaining_tables=len(remaining)
+        )
 
     def list_tables(
         self, event_id: str, *, limit: int = 100, cursor: Optional[str] = None
@@ -210,6 +280,245 @@ class EventService:
             return self._repo.list_tables(event_id, limit=limit, cursor=cursor)
         except ValueError as exc:
             raise DomainValidationError(str(exc)) from exc
+
+    # --- Venue Layout (Phase 4 interactive canvas) ---
+    def get_layout(self, event_id: str) -> VenueLayoutResponse:
+        """Return the complete top-down floor plan plus any live placement issues."""
+        event = self._require_event(event_id)
+        tables = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+        issues = validate_layout(
+            venue_width=event.venue_width,
+            venue_height=event.venue_height,
+            zones=event.zones,
+            fixtures=event.fixtures,
+            tables=tables,
+        )
+        return VenueLayoutResponse(
+            event_id=event.event_id,
+            venue_name=event.venue_name,
+            venue_width=event.venue_width,
+            venue_height=event.venue_height,
+            grid_size=event.grid_size,
+            zones=event.zones,
+            fixtures=event.fixtures,
+            tables=tables,
+            issues=issues,
+        )
+
+    def _merge_layout_tables(
+        self, existing: list[VenueTable], geometry: Optional[list]
+    ) -> list[VenueTable]:
+        """Apply geometry-only overrides onto the stored tables, keeping the rest."""
+        if geometry is None:
+            return existing
+        by_id = {t.table_id: t for t in existing}
+        merged: list[VenueTable] = []
+        for item in geometry:
+            table = by_id.get(item.table_id)
+            if table is None:
+                raise NotFoundError(
+                    f"Layout references unknown table '{item.table_id}'"
+                )
+            updates = item.model_dump(exclude_unset=True, exclude={"table_id"})
+            candidate = table.model_copy(update=updates)
+            try:
+                merged.append(VenueTable.model_validate(candidate.model_dump()))
+            except ValueError as exc:
+                raise DomainValidationError(
+                    f"Invalid geometry for table '{table.label}': {exc}"
+                ) from exc
+        touched = {t.table_id for t in merged}
+        merged.extend(t for t in existing if t.table_id not in touched)
+        return merged
+
+    def validate_layout_request(
+        self, event_id: str, payload: VenueLayoutValidateRequest
+    ) -> LayoutValidationResponse:
+        """Dry-run a prospective floor plan without writing anything."""
+        event = self._require_event(event_id)
+        existing_tables = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+        issues = validate_layout(
+            venue_width=payload.venue_width or event.venue_width,
+            venue_height=payload.venue_height or event.venue_height,
+            zones=payload.zones if payload.zones is not None else event.zones,
+            fixtures=(
+                payload.fixtures if payload.fixtures is not None else event.fixtures
+            ),
+            tables=self._merge_layout_tables(existing_tables, payload.tables),
+        )
+        errors = sum(1 for i in issues if i.severity == "error")
+        return LayoutValidationResponse(
+            is_valid=errors == 0,
+            error_count=errors,
+            warning_count=len(issues) - errors,
+            issues=issues,
+        )
+
+    def put_layout(
+        self, event_id: str, payload: VenueLayoutPutRequest
+    ) -> VenueLayoutResponse:
+        """Atomically persist canvas dimensions, zones, fixtures and table geometry."""
+        event = self._require_event(event_id)
+        existing_tables = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+
+        venue_width = payload.venue_width or event.venue_width
+        venue_height = payload.venue_height or event.venue_height
+        grid_size = payload.grid_size or event.grid_size
+        zones = payload.zones if payload.zones is not None else event.zones
+        fixtures = payload.fixtures if payload.fixtures is not None else event.fixtures
+        merged_tables = self._merge_layout_tables(existing_tables, payload.tables)
+
+        zone_ids = {z.zone_id for z in zones}
+        orphaned = [
+            t.label
+            for t in merged_tables
+            if t.zone_id is not None and t.zone_id not in zone_ids
+        ]
+        if orphaned:
+            raise DomainValidationError(
+                f"Cannot remove zones still referenced by tables: {', '.join(orphaned)}"
+            )
+
+        issues = validate_layout(
+            venue_width=venue_width,
+            venue_height=venue_height,
+            zones=zones,
+            fixtures=fixtures,
+            tables=merged_tables,
+        )
+        errors = [i for i in issues if i.severity == "error"]
+        if errors and payload.enforce_validation:
+            raise DomainValidationError(
+                "Layout has invalid table placement: "
+                + "; ".join(i.message for i in errors[:10])
+                + (f" (+{len(errors) - 10} more)" if len(errors) > 10 else "")
+            )
+
+        try:
+            updated_event = Event.model_validate(
+                event.model_copy(
+                    update={
+                        "venue_width": venue_width,
+                        "venue_height": venue_height,
+                        "grid_size": grid_size,
+                        "zones": zones,
+                        "fixtures": fixtures,
+                    }
+                ).model_dump()
+            )
+        except ValueError as exc:
+            raise DomainValidationError(str(exc)) from exc
+
+        self._repo.update_event(updated_event)
+        if payload.tables is not None:
+            self._repo.put_tables(event_id, merged_tables, replace=True)
+
+        return self.get_layout(event_id)
+
+    # --- Venue Layout Snapshots ---
+    def save_layout_snapshot(
+        self, event_id: str, payload: LayoutSnapshotCreateRequest
+    ) -> VenueLayoutSnapshot:
+        """Capture the current floor plan under a restorable name."""
+        event = self._require_event(event_id)
+        tables = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+        snapshot = VenueLayoutSnapshot(
+            event_id=event_id,
+            name=payload.name,
+            description=payload.description,
+            venue_width=event.venue_width,
+            venue_height=event.venue_height,
+            grid_size=event.grid_size,
+            zones=event.zones,
+            fixtures=event.fixtures,
+            tables=tables,
+        )
+        return self._repo.save_layout_snapshot(snapshot)
+
+    def list_layout_snapshots(
+        self, event_id: str, *, limit: int = 50, cursor: Optional[str] = None
+    ) -> PageResult[VenueLayoutSnapshot]:
+        self._require_event(event_id)
+        try:
+            return self._repo.list_layout_snapshots(event_id, limit=limit, cursor=cursor)
+        except ValueError as exc:
+            raise DomainValidationError(str(exc)) from exc
+
+    def restore_layout_snapshot(
+        self, event_id: str, snapshot_id: str
+    ) -> VenueLayoutResponse:
+        """Restore a saved floor plan, keeping tables that the snapshot still contains.
+
+        Tables created after the snapshot was taken are left untouched rather than
+        deleted, because deleting them would silently discard their seat assignments.
+        """
+        event = self._require_event(event_id)
+        snapshot = self._repo.get_layout_snapshot(event_id, snapshot_id)
+        if snapshot is None:
+            raise NotFoundError(
+                f"Layout snapshot '{snapshot_id}' not found for event '{event_id}'"
+            )
+
+        existing_tables = self._collect_all(
+            lambda c: self._repo.list_tables(event_id, limit=500, cursor=c)
+        )
+        snapshot_geometry = {t.table_id: t for t in snapshot.tables}
+        restored: list[VenueTable] = []
+        for table in existing_tables:
+            saved = snapshot_geometry.get(table.table_id)
+            if saved is None:
+                restored.append(table)
+                continue
+            restored.append(
+                table.model_copy(
+                    update={
+                        "x": saved.x,
+                        "y": saved.y,
+                        "width": saved.width,
+                        "height": saved.height,
+                        "rotation_deg": saved.rotation_deg,
+                        "shape": saved.shape,
+                        "purpose": saved.purpose,
+                        "zone_id": saved.zone_id,
+                    }
+                )
+            )
+
+        zone_ids = {z.zone_id for z in snapshot.zones}
+        for table in restored:
+            if table.zone_id is not None and table.zone_id not in zone_ids:
+                raise DomainValidationError(
+                    f"Cannot restore snapshot '{snapshot.name}': table '{table.label}' "
+                    f"references zone '{table.zone_id}' which the snapshot does not contain."
+                )
+
+        updated_event = event.model_copy(
+            update={
+                "venue_width": snapshot.venue_width,
+                "venue_height": snapshot.venue_height,
+                "grid_size": snapshot.grid_size,
+                "zones": snapshot.zones,
+                "fixtures": snapshot.fixtures,
+            }
+        )
+        self._repo.update_event(Event.model_validate(updated_event.model_dump()))
+        self._repo.put_tables(event_id, restored, replace=True)
+        return self.get_layout(event_id)
+
+    def delete_layout_snapshot(self, event_id: str, snapshot_id: str) -> None:
+        self._require_event(event_id)
+        if not self._repo.delete_layout_snapshot(event_id, snapshot_id):
+            raise NotFoundError(
+                f"Layout snapshot '{snapshot_id}' not found for event '{event_id}'"
+            )
 
     # --- Guests ---
     def add_guest(self, event_id: str, payload: GuestCreateRequest) -> Guest:

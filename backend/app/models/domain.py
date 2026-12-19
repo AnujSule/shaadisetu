@@ -66,11 +66,23 @@ def _validate_finite(value: object) -> float:
     return num
 
 
+def _validate_optional_finite(value: object) -> Optional[float]:
+    """Allow ``None`` for optional geometry fields, otherwise require a finite float."""
+    if value is None:
+        return None
+    return _validate_finite(value)
+
+
 EntityId = Annotated[str, BeforeValidator(_validate_uuid)]
 NonEmptyStr = Annotated[str, BeforeValidator(_strip_non_empty)]
 OptionalCleanStr = Annotated[Optional[str], BeforeValidator(_strip_optional)]
 IsoDateStr = Annotated[str, BeforeValidator(_validate_iso_date)]
 FiniteCoord = Annotated[float, BeforeValidator(_validate_finite)]
+OptionalFiniteCoord = Annotated[Optional[float], BeforeValidator(_validate_optional_finite)]
+
+# Canvas coordinate space bounds shared by venue dimensions, zones, fixtures and tables.
+MAX_CANVAS_COORD = 5000.0
+MIN_VENUE_DIMENSION = 200.0
 
 
 class Side(str, Enum):
@@ -89,6 +101,55 @@ class RsvpStatus(str, Enum):
 class TableShape(str, Enum):
     ROUND = "round"
     RECT = "rect"
+    SQUARE = "square"
+    OVAL = "oval"
+
+
+class TablePurpose(str, Enum):
+    """Special-purpose classification used for visual distinction on the venue canvas."""
+
+    STANDARD = "standard"
+    HEAD = "head"
+    SWEETHEART = "sweetheart"
+    VIP = "vip"
+    FAMILY = "family"
+    KIDS = "kids"
+    ELDERS = "elders"
+    STAFF = "staff"
+
+
+class FixtureKind(str, Enum):
+    """Non-seating venue element rendered on the top-down floor plan."""
+
+    WALL = "wall"
+    ENTRANCE = "entrance"
+    EXIT = "exit"
+    STAGE = "stage"
+    MANDAP = "mandap"
+    DANCE_FLOOR = "dance_floor"
+    BUFFET = "buffet"
+    BAR = "bar"
+    PATHWAY = "pathway"
+    PILLAR = "pillar"
+    RESTROOM = "restroom"
+    GIFT_TABLE = "gift_table"
+    DJ_BOOTH = "dj_booth"
+    OBSTACLE = "obstacle"
+
+
+def default_table_footprint(shape: TableShape, capacity: int) -> tuple[float, float]:
+    """Derive a sensible default top-down footprint (width, height) in canvas units.
+
+    Used whenever a table has no explicit ``width``/``height`` so that legacy tables
+    and bulk-imported floor plans still render at a plausible scale on the canvas.
+    """
+    seats = max(1, min(capacity, 24))
+    if shape == TableShape.RECT:
+        return (round(70.0 + 13.0 * seats, 2), 90.0)
+    if shape == TableShape.OVAL:
+        return (round(70.0 + 10.0 * seats, 2), 100.0)
+    diameter = round(max(80.0, 56.0 + 6.0 * seats), 2)
+    return (diameter, diameter)
 
 
 class PlanTrigger(str, Enum):
@@ -120,6 +181,26 @@ class VenueZone(BaseModel):
     height: FiniteCoord = Field(default=200.0, gt=0.0, le=5000.0)
 
 
+class VenueFixture(BaseModel):
+    """Non-seating venue element (wall, stage, dance floor, buffet, pathway, obstacle).
+
+    Geometry uses the same top-down canvas coordinate space as ``VenueZone`` and
+    ``VenueTable``: ``x``/``y`` is the top-left corner of the un-rotated rectangle,
+    and ``rotation_deg`` rotates it clockwise about its own centre.
+    """
+
+    fixture_id: NonEmptyStr
+    kind: FixtureKind
+    label: NonEmptyStr
+    x: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    y: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    width: FiniteCoord = Field(default=120.0, gt=0.0, le=MAX_CANVAS_COORD)
+    height: FiniteCoord = Field(default=120.0, gt=0.0, le=MAX_CANVAS_COORD)
+    rotation_deg: FiniteCoord = Field(default=0.0, ge=0.0, lt=360.0)
+    is_blocking: bool = True
+    notes: OptionalCleanStr = None
+
+
 class Event(BaseModel):
     """Root wedding event container."""
 
@@ -130,6 +211,10 @@ class Event(BaseModel):
     status: NonEmptyStr = "draft"
     active_plan_id: Optional[EntityId] = None
     zones: list[VenueZone] = Field(default_factory=list)
+    fixtures: list[VenueFixture] = Field(default_factory=list)
+    venue_width: FiniteCoord = Field(default=1200.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
+    venue_height: FiniteCoord = Field(default=820.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
+    grid_size: FiniteCoord = Field(default=10.0, ge=1.0, le=200.0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @model_validator(mode="after")
@@ -139,6 +224,13 @@ class Event(BaseModel):
             if zone.zone_id in seen:
                 raise ValueError(f"Duplicate zone_id '{zone.zone_id}' in event zones")
             seen.add(zone.zone_id)
+        seen_fixtures: set[str] = set()
+        for fixture in self.fixtures:
+            if fixture.fixture_id in seen_fixtures:
+                raise ValueError(
+                    f"Duplicate fixture_id '{fixture.fixture_id}' in event fixtures"
+                )
+            seen_fixtures.add(fixture.fixture_id)
         return self
 
 
@@ -150,13 +242,27 @@ class VenueTable(BaseModel):
     label: NonEmptyStr
     capacity: int = Field(..., ge=1, le=24)
     shape: TableShape = TableShape.ROUND
-    x: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
-    y: FiniteCoord = Field(default=0.0, ge=0.0, le=5000.0)
+    x: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    y: FiniteCoord = Field(default=0.0, ge=0.0, le=MAX_CANVAS_COORD)
+    width: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    height: OptionalFiniteCoord = Field(default=None, gt=0.0, le=2000.0)
+    rotation_deg: FiniteCoord = Field(default=0.0, ge=0.0, lt=360.0)
+    purpose: TablePurpose = TablePurpose.STANDARD
     zone_id: OptionalCleanStr = None
     is_wheelchair_accessible: bool = False
     is_warm_comfort: bool = True
     away_from_draughts: bool = True
     vip_priority: int = Field(default=0, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def fill_default_footprint(self) -> "VenueTable":
+        """Guarantee concrete canvas dimensions so clients never have to guess them."""
+        default_w, default_h = default_table_footprint(self.shape, self.capacity)
+        if self.width is None:
+            self.width = default_w
+        if self.height is None:
+            self.height = default_h
+        return self
 
 
 class Guest(BaseModel):
@@ -292,6 +398,22 @@ class SeatingPlanSummary(BaseModel):
     num_variables: int = 0
     num_constraints: int = 0
     churn_count: int = 0
+
+
+class VenueLayoutSnapshot(BaseModel):
+    """Named, restorable capture of the complete venue floor plan geometry."""
+
+    snapshot_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    name: NonEmptyStr
+    description: OptionalCleanStr = None
+    venue_width: FiniteCoord = Field(default=1200.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
+    venue_height: FiniteCoord = Field(default=820.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
+    grid_size: FiniteCoord = Field(default=10.0, ge=1.0, le=200.0)
+    zones: list[VenueZone] = Field(default_factory=list)
+    fixtures: list[VenueFixture] = Field(default_factory=list)
+    tables: list[VenueTable] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class GuestFilter(BaseModel):

@@ -6,7 +6,12 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.v1.deps import get_event_service
 from app.config import Settings, get_settings
-from app.models.api import TableListResponse, TablesPutRequest, TableUpdateRequest
+from app.models.api import (
+    TableDeleteResponse,
+    TableListResponse,
+    TablesPutRequest,
+    TableUpdateRequest,
+)
 from app.models.domain import EntityId, VenueTable
 from app.services.event_service import EventService
 
@@ -49,3 +54,13 @@ def update_table(
 ) -> VenueTable:
     """Partially update an individual venue table."""
     return service.update_table(event_id, table_id, payload)
+
+
+@router.delete("/{table_id}", response_model=TableDeleteResponse)
+def delete_table(
+    event_id: EntityId,
+    table_id: EntityId,
+    service: EventService = Depends(get_event_service),
+) -> TableDeleteResponse:
+    """Remove a table from the floor plan (409 while guests are still seated at it)."""
+    return service.delete_table(event_id, table_id)
