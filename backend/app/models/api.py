@@ -8,8 +8,12 @@ from pydantic import BaseModel, Field
 from app.models.domain import (
     MAX_CANVAS_COORD,
     MIN_VENUE_DIMENSION,
+    AuditLogEntry,
     EntityId,
     Event,
+    EventInvitation,
+    EventMember,
+    EventRole,
     FiniteCoord,
     Guest,
     GuestConflict,
@@ -27,6 +31,7 @@ from app.models.domain import (
     Side,
     TablePurpose,
     TableShape,
+    User,
     VenueFixture,
     VenueLayoutSnapshot,
     VenueTable,
@@ -42,6 +47,9 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     storage_backend: str
+    database_ready: bool = True
+    alembic_revision: Optional[str] = None
+    auth_enabled: bool = True
     python_version: str
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -82,12 +90,14 @@ class EventUpdateRequest(BaseModel):
         default=None, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD
     )
     grid_size: Optional[FiniteCoord] = Field(default=None, ge=1.0, le=200.0)
+    expected_version: Optional[int] = Field(default=None, ge=1)
 
 
 class EventListResponse(BaseModel):
-    """Cursor-paginated list of wedding events."""
+    """Cursor-paginated list of wedding events accessible to the current user."""
 
     items: list[Event]
+    event_roles: dict[str, EventRole] = Field(default_factory=dict)
     next_cursor: Optional[str] = None
     limit: int
 
@@ -120,6 +130,7 @@ class EventWorkspaceResponse(BaseModel):
     summary: EventSummaryStats
     active_plan: Optional[SeatingPlan] = None
     active_assignments: list[SeatAssignment] = Field(default_factory=list)
+    my_role: Optional[EventRole] = None
 
 
 # --- Guest API Schemas ---
@@ -252,6 +263,7 @@ class VenueLayoutResponse(BaseModel):
     fixtures: list[VenueFixture] = Field(default_factory=list)
     tables: list[VenueTable] = Field(default_factory=list)
     issues: list[LayoutIssue] = Field(default_factory=list)
+    event_version: int = 1
 
 
 class LayoutTableGeometryInput(BaseModel):
@@ -282,6 +294,7 @@ class VenueLayoutPutRequest(BaseModel):
     fixtures: Optional[list[VenueFixture]] = None
     tables: Optional[list[LayoutTableGeometryInput]] = None
     enforce_validation: bool = True
+    expected_version: Optional[int] = Field(default=None, ge=1)
 
 
 class VenueLayoutValidateRequest(BaseModel):
@@ -433,6 +446,7 @@ class MoveGuestRequest(BaseModel):
     guest_id: EntityId
     target_table_id: EntityId
     lock_after_move: Optional[bool] = None
+    expected_revision: Optional[int] = Field(default=None, ge=1)
 
 
 class AssignSeatRequest(BaseModel):
@@ -449,12 +463,14 @@ class AssignSeatRequest(BaseModel):
     target_seat_index: Optional[int] = Field(default=None, ge=0, le=23)
     on_occupied: Literal["swap", "reject"] = "swap"
     lock_after_move: Optional[bool] = None
+    expected_revision: Optional[int] = Field(default=None, ge=1)
 
 
 class LockAssignmentRequest(BaseModel):
     """Request to persist or clear a seat lock on a guest assignment."""
 
     is_locked: bool
+    expected_revision: Optional[int] = Field(default=None, ge=1)
 
 
 class GuestAssignmentDiffItem(BaseModel):
@@ -499,3 +515,70 @@ class PlanComparisonResponse(BaseModel):
     removed_or_unconfirmed_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
     unassigned_confirmed_guests: list[GuestAssignmentDiffItem] = Field(default_factory=list)
     table_occupancy_deltas: list[TableOccupancyDelta] = Field(default_factory=list)
+
+
+# --- Audit History API Schemas ---
+
+
+class AuditLogListResponse(BaseModel):
+    """Cursor-paginated immutable audit log entries for an event."""
+
+    items: list[AuditLogEntry]
+    next_cursor: Optional[str] = None
+    limit: int
+
+
+# --- Auth & Collaboration API Schemas (Phase 6) ---
+
+
+class RegisterRequest(BaseModel):
+    email: NonEmptyStr = Field(..., max_length=254)
+    display_name: NonEmptyStr = Field(..., max_length=120)
+    password: str = Field(..., min_length=8, max_length=256)
+
+
+class LoginRequest(BaseModel):
+    email: NonEmptyStr = Field(..., max_length=254)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class AuthSessionResponse(BaseModel):
+    user: User
+    token: str
+    expires_at: datetime
+
+
+class AuthMeResponse(BaseModel):
+    user: User
+    auth_enabled: bool = True
+    pending_invitations: list[EventInvitation] = Field(default_factory=list)
+
+
+class AcceptInvitationRequest(BaseModel):
+    token: NonEmptyStr
+
+
+class InviteCreateRequest(BaseModel):
+    email: NonEmptyStr = Field(..., max_length=254)
+    role: EventRole = EventRole.PLANNER
+
+
+class InviteCreateResponse(BaseModel):
+    invitation: EventInvitation
+    invite_token: str
+
+
+class MemberRoleUpdateRequest(BaseModel):
+    role: EventRole
+
+
+class TransferOwnershipRequest(BaseModel):
+    new_owner_user_id: EntityId
+
+
+class EventMembersResponse(BaseModel):
+    items: list[EventMember]
+
+
+class EventInvitationsResponse(BaseModel):
+    items: list[EventInvitation]

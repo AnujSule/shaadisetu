@@ -559,6 +559,9 @@ export function FloorPlanTab({ workspace, onWorkspaceUpdated }: FloorPlanTabProp
         venue_height: draft.venueHeight,
         grid_size: draft.gridSize,
         fixtures: draft.fixtures,
+        ...(layout?.event_version !== undefined
+          ? { expected_version: layout.event_version }
+          : {}),
         tables: draft.tables.map((t) => ({
           table_id: t.table_id,
           x: t.x,
@@ -583,7 +586,7 @@ export function FloorPlanTab({ workspace, onWorkspaceUpdated }: FloorPlanTabProp
     } finally {
       setSaving(false);
     }
-  }, [clearHistory, draft, eventId, onWorkspaceUpdated]);
+  }, [clearHistory, draft, eventId, layout?.event_version, onWorkspaceUpdated]);
 
   const handleDiscard = useCallback(() => {
     if (!layout) return;
@@ -608,6 +611,9 @@ export function FloorPlanTab({ workspace, onWorkspaceUpdated }: FloorPlanTabProp
         target_table_id: tableId,
         target_seat_index: seatIndex,
         on_occupied: "swap",
+        ...(planDetail.plan.revision !== undefined
+          ? { expected_revision: planDetail.plan.revision }
+          : {}),
       });
       setPlanDetail(updated);
       setPlans((prev) =>

@@ -4,10 +4,14 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
-from app.api.v1.deps import get_event_service
+from app.api.v1.deps import (
+    get_event_service,
+    require_event_planner,
+    require_event_viewer,
+)
 from app.config import Settings, get_settings
 from app.models.api import GuestCreateRequest, GuestListResponse, GuestUpdateRequest
-from app.models.domain import EntityId, Guest, GuestFilter, RsvpStatus, Side
+from app.models.domain import EntityId, EventRole, Guest, GuestFilter, RsvpStatus, Side
 from app.services.event_service import EventService
 
 router = APIRouter(prefix="/events/{event_id}/guests", tags=["guests"])
@@ -26,9 +30,10 @@ def list_guests(
     needs_wheelchair: Optional[bool] = Query(default=None),
     meal_tag: Optional[str] = Query(default=None),
     settings: Settings = Depends(get_settings),
+    _role: Optional[EventRole] = Depends(require_event_viewer),
     service: EventService = Depends(get_event_service),
 ) -> GuestListResponse:
-    """List, search, and filter guests with cursor pagination."""
+    """List, search, and filter guests with cursor pagination (viewer+)."""
     guest_filter = GuestFilter(
         search=search,
         group_id=group_id,
@@ -51,9 +56,10 @@ def list_guests(
 def add_guest(
     event_id: EntityId,
     payload: GuestCreateRequest,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: EventService = Depends(get_event_service),
 ) -> Guest:
-    """Add a guest to a wedding event."""
+    """Add a guest to a wedding event (planner+)."""
     return service.add_guest(event_id, payload)
 
 
@@ -62,9 +68,10 @@ def update_guest(
     event_id: EntityId,
     guest_id: EntityId,
     payload: GuestUpdateRequest,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: EventService = Depends(get_event_service),
 ) -> Guest:
-    """Update a guest's details, RSVP status, or accessibility requirements."""
+    """Update a guest's details, RSVP status, or accessibility requirements (planner+)."""
     return service.update_guest(event_id, guest_id, payload)
 
 
@@ -72,8 +79,9 @@ def update_guest(
 def delete_guest(
     event_id: EntityId,
     guest_id: EntityId,
+    _role: Optional[EventRole] = Depends(require_event_planner),
     service: EventService = Depends(get_event_service),
 ) -> Response:
-    """Remove a guest and any conflicts referencing that guest."""
+    """Remove a guest and any conflicts referencing that guest (planner+)."""
     service.delete_guest(event_id, guest_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

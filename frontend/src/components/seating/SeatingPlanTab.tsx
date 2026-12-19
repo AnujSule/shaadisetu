@@ -214,6 +214,9 @@ export function SeatingPlanTab({
       guest_id: guestId,
       target_table_id: targetTableId,
       lock_after_move: lockAfterMove,
+      ...(planDetail.plan.revision !== undefined
+        ? { expected_revision: planDetail.plan.revision }
+        : {}),
     });
     setPlanDetail(updated);
     setPlans((prev) =>
@@ -232,7 +235,8 @@ export function SeatingPlanTab({
         eventId,
         planDetail.plan.plan_id,
         guestId,
-        nextLocked
+        nextLocked,
+        planDetail.plan.revision
       );
       const refreshed = await getPlanDetail(eventId, planDetail.plan.plan_id);
       setPlanDetail(refreshed);

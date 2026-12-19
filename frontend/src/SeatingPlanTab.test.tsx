@@ -265,6 +265,7 @@ describe("Phase 3B Seating Plan UI", () => {
           version: "0.1.0",
           environment: "local",
           storage_backend: "memory",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-18T08:00:00Z",
         });
@@ -336,6 +337,7 @@ describe("Phase 3B Seating Plan UI", () => {
           version: "0.1.0",
           environment: "local",
           storage_backend: "memory",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-18T08:00:00Z",
         });
@@ -541,6 +543,7 @@ describe("Phase 3B Seating Plan UI", () => {
           version: "0.1.0",
           environment: "local",
           storage_backend: "memory",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-18T08:00:00Z",
         });
@@ -644,6 +647,7 @@ describe("Phase 3B Seating Plan UI", () => {
           version: "0.1.0",
           environment: "local",
           storage_backend: "memory",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-18T08:00:00Z",
         });
@@ -746,6 +750,7 @@ describe("Phase 3B Seating Plan UI", () => {
           version: "0.1.0",
           environment: "local",
           storage_backend: "memory",
+          auth_enabled: false,
           python_version: "3.11.18",
           timestamp: "2026-12-18T08:00:00Z",
         });

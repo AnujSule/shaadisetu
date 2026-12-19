@@ -201,6 +201,22 @@ class VenueFixture(BaseModel):
     notes: OptionalCleanStr = None
 
 
+class EventRole(str, Enum):
+    """Event-level collaboration role governing authorization."""
+
+    OWNER = "owner"
+    ADMIN = "admin"
+    PLANNER = "planner"
+    VIEWER = "viewer"
+
+
+class InvitationStatus(str, Enum):
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
 class Event(BaseModel):
     """Root wedding event container."""
 
@@ -209,13 +225,16 @@ class Event(BaseModel):
     date: IsoDateStr
     venue_name: NonEmptyStr
     status: NonEmptyStr = "draft"
+    owner_user_id: Optional[EntityId] = None
     active_plan_id: Optional[EntityId] = None
     zones: list[VenueZone] = Field(default_factory=list)
     fixtures: list[VenueFixture] = Field(default_factory=list)
     venue_width: FiniteCoord = Field(default=1200.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
     venue_height: FiniteCoord = Field(default=820.0, ge=MIN_VENUE_DIMENSION, le=MAX_CANVAS_COORD)
     grid_size: FiniteCoord = Field(default=10.0, ge=1.0, le=200.0)
+    version: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @model_validator(mode="after")
     def validate_unique_zone_ids(self) -> "Event":
@@ -434,6 +453,73 @@ class PageResult(BaseModel, Generic[T]):
     items: list[T]
     next_cursor: Optional[str] = None
     limit: int
+
+
+class User(BaseModel):
+    """Registered organizer account (never exposes password_hash)."""
+
+    user_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    email: NonEmptyStr
+    display_name: NonEmptyStr
+    is_active: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class UserSession(BaseModel):
+    """Server-side opaque session record keyed by SHA-256 token hash."""
+
+    token_hash: NonEmptyStr
+    user_id: EntityId
+    user_agent: OptionalCleanStr = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    expires_at: datetime
+    last_seen_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    revoked_at: Optional[datetime] = None
+
+
+class EventMember(BaseModel):
+    """Event-level membership and role assignment."""
+
+    event_id: EntityId
+    user_id: EntityId
+    role: EventRole
+    email: Optional[str] = None
+    display_name: Optional[str] = None
+    invited_by_user_id: Optional[EntityId] = None
+    joined_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class EventInvitation(BaseModel):
+    """Pending or completed invitation for a collaborator to join an event."""
+
+    invitation_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    event_name: Optional[str] = None
+    email: NonEmptyStr
+    role: EventRole
+    invited_by_user_id: EntityId
+    invited_by_name: Optional[str] = None
+    status: InvitationStatus = InvitationStatus.PENDING
+    expires_at: datetime
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    accepted_by_user_id: Optional[EntityId] = None
+    accepted_at: Optional[datetime] = None
+
+
+class AuditLogEntry(BaseModel):
+    """Immutable audit record tracking state-changing operations per event."""
+
+    audit_id: EntityId = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_id: EntityId
+    entity_type: NonEmptyStr
+    entity_id: NonEmptyStr
+    action: NonEmptyStr
+    actor: NonEmptyStr = "system"
+    actor_user_id: Optional[EntityId] = None
+    summary: NonEmptyStr
+    details: dict[str, object] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class EventWorkspace(BaseModel):

@@ -28,11 +28,22 @@ C1 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-c1"))
 C2 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "test-c2"))
 
 
-def test_settings_defaults() -> None:
+def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SHAADISETU_STORAGE_BACKEND", raising=False)
+    monkeypatch.delenv("SHAADISETU_DATABASE_URL", raising=False)
+    monkeypatch.delenv("SHAADISETU_AUTH_ENABLED", raising=False)
     settings = Settings()
     assert settings.api_v1_prefix == "/api/v1"
-    assert settings.storage_backend == "memory"
+    assert settings.storage_backend == "sqlite"
+    assert settings.auto_migrate is True
+    assert settings.auth_enabled is True
     assert "http://localhost:5173" in settings.cors_origins
+
+    with pytest.raises(ValidationError):
+        Settings(storage_backend="postgres", database_url=None)
+
+    with pytest.raises(ValidationError):
+        Settings(environment="prod", auth_enabled=False)
 
 
 def test_guest_conflict_canonical_ordering_and_distinct_check() -> None:

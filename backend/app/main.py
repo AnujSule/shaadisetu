@@ -1,12 +1,32 @@
 """FastAPI application entrypoint for ShaadiSetu."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_v1_router
 from app.config import Settings, get_settings
-from app.services.exceptions import ConflictError, DomainValidationError, NotFoundError
+from app.db import close_repository, get_repository
+from app.services.exceptions import (
+    ConflictError,
+    DomainValidationError,
+    ForbiddenError,
+    NotFoundError,
+    UnauthorizedError,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize repository (and run migrations if enabled) on startup; dispose on exit."""
+    get_repository()
+    try:
+        yield
+    finally:
+        close_repository()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -18,6 +38,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=cfg.app_version,
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -27,6 +48,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(UnauthorizedError)
+    async def handle_unauthorized(_request: Request, exc: UnauthorizedError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": str(exc)})
+
+    @app.exception_handler(ForbiddenError)
+    async def handle_forbidden(_request: Request, exc: ForbiddenError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"detail": str(exc)})
 
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_request: Request, exc: NotFoundError) -> JSONResponse:

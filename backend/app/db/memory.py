@@ -2,22 +2,34 @@
 
 import base64
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+import copy
+from datetime import datetime
 from threading import RLock
 from typing import Optional, TypeVar
 
 from app.db.base import EventRepository
 from app.models.domain import (
+    AuditLogEntry,
     Event,
+    EventInvitation,
+    EventMember,
+    EventRole,
     EventWorkspace,
     Guest,
     GuestConflict,
     GuestFilter,
+    InvitationStatus,
     PageResult,
     SeatAssignment,
     SeatingPlan,
+    User,
+    UserSession,
     VenueLayoutSnapshot,
     VenueTable,
 )
+from app.services.exceptions import ConcurrencyConflictError, ConflictError
 
 T = TypeVar("T")
 
@@ -84,6 +96,64 @@ class InMemoryRepository(EventRepository):
         # Keyed by (event_id, plan_id) -> {guest_id: SeatAssignment}
         self._assignments: dict[tuple[str, str], dict[str, SeatAssignment]] = defaultdict(dict)
         self._layout_snapshots: dict[str, dict[str, VenueLayoutSnapshot]] = defaultdict(dict)
+        self._audit_logs: dict[str, list[AuditLogEntry]] = defaultdict(list)
+        self._users: dict[str, User] = {}
+        self._user_hashes: dict[str, str] = {}
+        self._sessions: dict[str, UserSession] = {}
+        self._members: dict[str, dict[str, EventMember]] = defaultdict(dict)
+        self._invitations: dict[str, EventInvitation] = {}
+        self._invitation_tokens: dict[str, str] = {}
+        self._tx_depth = 0
+
+    # --- Transaction & Health ---
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self._lock:
+            snapshot = None
+            if self._tx_depth == 0:
+                snapshot = (
+                    copy.deepcopy(self._events),
+                    copy.deepcopy(self._tables),
+                    copy.deepcopy(self._guests),
+                    copy.deepcopy(self._conflicts),
+                    copy.deepcopy(self._plans),
+                    copy.deepcopy(self._assignments),
+                    copy.deepcopy(self._layout_snapshots),
+                    copy.deepcopy(self._audit_logs),
+                    copy.deepcopy(self._users),
+                    copy.deepcopy(self._user_hashes),
+                    copy.deepcopy(self._sessions),
+                    copy.deepcopy(self._members),
+                    copy.deepcopy(self._invitations),
+                    copy.deepcopy(self._invitation_tokens),
+                )
+            self._tx_depth += 1
+            try:
+                yield
+            except Exception:
+                if snapshot is not None:
+                    (
+                        self._events,
+                        self._tables,
+                        self._guests,
+                        self._conflicts,
+                        self._plans,
+                        self._assignments,
+                        self._layout_snapshots,
+                        self._audit_logs,
+                        self._users,
+                        self._user_hashes,
+                        self._sessions,
+                        self._members,
+                        self._invitations,
+                        self._invitation_tokens,
+                    ) = snapshot
+                raise
+            finally:
+                self._tx_depth -= 1
+
+    def ping(self) -> bool:
+        return True
 
     # --- Events ---
     def create_event(self, event: Event) -> Event:
@@ -94,15 +164,23 @@ class InMemoryRepository(EventRepository):
             self._events[event.event_id] = stored
             return stored.model_copy(deep=True)
 
-    def get_event(self, event_id: str) -> Optional[Event]:
+    def get_event(self, event_id: str, *, for_update: bool = False) -> Optional[Event]:
         with self._lock:
             event = self._events.get(event_id)
             return event.model_copy(deep=True) if event else None
 
-    def update_event(self, event: Event) -> Event:
+    def update_event(
+        self, event: Event, *, expected_version: Optional[int] = None
+    ) -> Event:
         with self._lock:
-            if event.event_id not in self._events:
+            existing = self._events.get(event.event_id)
+            if existing is None:
                 raise KeyError(f"Event '{event.event_id}' not found")
+            if expected_version is not None and existing.version != expected_version:
+                raise ConcurrencyConflictError(
+                    f"Event '{event.event_id}' was modified concurrently "
+                    f"(expected version {expected_version}, current version {existing.version})."
+                )
             stored = event.model_copy(deep=True)
             self._events[event.event_id] = stored
             return stored.model_copy(deep=True)
@@ -188,7 +266,11 @@ class InMemoryRepository(EventRepository):
                         f"Guest '{guest.guest_id}' event_id '{guest.event_id}' != '{event_id}'"
                     )
                 bucket[guest.guest_id] = guest.model_copy(deep=True)
+            removed_ids = set(self._guests[event_id].keys()) - set(bucket.keys())
             self._guests[event_id] = bucket
+            if removed_ids:
+                for gid in removed_ids:
+                    self._cascade_delete_guest_refs(event_id, gid)
             return [g.model_copy(deep=True) for g in guests]
 
     def get_guest(self, event_id: str, guest_id: str) -> Optional[Guest]:
@@ -202,7 +284,25 @@ class InMemoryRepository(EventRepository):
             if not guests or guest_id not in guests:
                 return False
             del guests[guest_id]
+            self._cascade_delete_guest_refs(event_id, guest_id)
             return True
+
+    def _cascade_delete_guest_refs(self, event_id: str, guest_id: str) -> None:
+        conflicts = self._conflicts.get(event_id)
+        if conflicts:
+            stale_conflicts = [
+                cid
+                for cid, c in conflicts.items()
+                if c.guest_a_id == guest_id or c.guest_b_id == guest_id
+            ]
+            for cid in stale_conflicts:
+                del conflicts[cid]
+        for (ev_id, plan_id), assignments in self._assignments.items():
+            if ev_id == event_id and guest_id in assignments:
+                del assignments[guest_id]
+                plan = self._plans.get(event_id, {}).get(plan_id)
+                if plan is not None:
+                    plan.assignment_count = len(assignments)
 
     def list_guests(
         self,
@@ -303,26 +403,48 @@ class InMemoryRepository(EventRepository):
         self,
         plan: SeatingPlan,
         assignments: list[SeatAssignment],
+        *,
+        expected_revision: Optional[int] = None,
     ) -> SeatingPlan:
         with self._lock:
             if plan.event_id not in self._events:
                 raise KeyError(f"Event '{plan.event_id}' not found")
+            existing = self._plans.get(plan.event_id, {}).get(plan.plan_id)
+            if existing is not None and expected_revision is not None and existing.revision != expected_revision:
+                raise ConcurrencyConflictError(
+                    f"Plan '{plan.plan_id}' was modified concurrently "
+                    f"(expected revision {expected_revision}, current revision {existing.revision})."
+                )
+            for other in self._plans.get(plan.event_id, {}).values():
+                if other.plan_id != plan.plan_id and other.version == plan.version:
+                    raise ConcurrencyConflictError(
+                        f"Plan version {plan.version} already exists for event '{plan.event_id}'."
+                    )
             stored_plan = plan.model_copy(deep=True)
             stored_plan.assignment_count = len(assignments)
             self._plans[plan.event_id][plan.plan_id] = stored_plan
 
             bucket: dict[str, SeatAssignment] = {}
+            seen_chairs: set[tuple[str, int]] = set()
             for assignment in assignments:
                 if assignment.event_id != plan.event_id or assignment.plan_id != plan.plan_id:
                     raise ValueError(
                         f"Assignment for guest '{assignment.guest_id}' does not match "
                         f"event '{plan.event_id}' / plan '{plan.plan_id}'"
                     )
+                chair = (assignment.table_id, assignment.seat_index)
+                if chair in seen_chairs:
+                    raise ValueError(
+                        f"Duplicate chair assignment at table '{assignment.table_id}' seat {assignment.seat_index}"
+                    )
+                seen_chairs.add(chair)
                 bucket[assignment.guest_id] = assignment.model_copy(deep=True)
             self._assignments[(plan.event_id, plan.plan_id)] = bucket
             return stored_plan.model_copy(deep=True)
 
-    def get_plan(self, event_id: str, plan_id: str) -> Optional[SeatingPlan]:
+    def get_plan(
+        self, event_id: str, plan_id: str, *, for_update: bool = False
+    ) -> Optional[SeatingPlan]:
         with self._lock:
             plan = self._plans.get(event_id, {}).get(plan_id)
             return plan.model_copy(deep=True) if plan else None
@@ -398,6 +520,11 @@ class InMemoryRepository(EventRepository):
                     plan.assignment_count = len(bucket)
         return removed
 
+    def recount_plan_assignments(self, event_id: str) -> None:
+        with self._lock:
+            for plan_id, plan in self._plans.get(event_id, {}).items():
+                plan.assignment_count = len(self._assignments.get((event_id, plan_id), {}))
+
     # --- Venue Layout Snapshots ---
     def save_layout_snapshot(self, snapshot: VenueLayoutSnapshot) -> VenueLayoutSnapshot:
         with self._lock:
@@ -435,6 +562,235 @@ class InMemoryRepository(EventRepository):
                 return False
             del snapshots[snapshot_id]
             return True
+
+    # --- Audit History ---
+    def record_audit_log(self, entry: AuditLogEntry) -> AuditLogEntry:
+        with self._lock:
+            if entry.event_id not in self._events:
+                raise KeyError(f"Event '{entry.event_id}' not found")
+            stored = entry.model_copy(deep=True)
+            self._audit_logs[entry.event_id].append(stored)
+            return stored.model_copy(deep=True)
+
+    def list_audit_logs(
+        self,
+        event_id: str,
+        *,
+        limit: int = 100,
+        cursor: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> PageResult[AuditLogEntry]:
+        with self._lock:
+            filtered = [
+                e.model_copy(deep=True)
+                for e in self._audit_logs.get(event_id, [])
+                if (entity_type is None or e.entity_type == entity_type)
+                and (action is None or e.action == action)
+            ]
+            ordered = sorted(
+                filtered, key=lambda x: (x.created_at, x.audit_id), reverse=True
+            )
+            return _paginate(ordered, limit=limit, cursor=cursor)
+
+    # --- Users & Sessions ---
+    def create_user(self, user: User, password_hash: str) -> User:
+        with self._lock:
+            email_lower = user.email.lower()
+            for existing in self._users.values():
+                if existing.email.lower() == email_lower:
+                    raise ConflictError(f"An account with email '{user.email}' already exists.")
+            stored = user.model_copy(deep=True)
+            self._users[stored.user_id] = stored
+            self._user_hashes[stored.user_id] = password_hash
+            return stored.model_copy(deep=True)
+
+    def get_user(self, user_id: str) -> Optional[User]:
+        with self._lock:
+            u = self._users.get(user_id)
+            return u.model_copy(deep=True) if u else None
+
+    def get_user_by_email_with_hash(self, email: str) -> Optional[tuple[User, str]]:
+        needle = email.strip().lower()
+        with self._lock:
+            for u in self._users.values():
+                if u.email.lower() == needle:
+                    return u.model_copy(deep=True), self._user_hashes[u.user_id]
+            return None
+
+    def create_session(self, session_record: UserSession) -> UserSession:
+        with self._lock:
+            stored = session_record.model_copy(deep=True)
+            self._sessions[stored.token_hash] = stored
+            return stored.model_copy(deep=True)
+
+    def get_active_session(
+        self, token_hash: str, *, now: datetime
+    ) -> Optional[tuple[UserSession, User]]:
+        with self._lock:
+            sess = self._sessions.get(token_hash)
+            if sess is None or sess.revoked_at is not None or sess.expires_at <= now:
+                return None
+            user = self._users.get(sess.user_id)
+            if user is None or not user.is_active:
+                return None
+            return sess.model_copy(deep=True), user.model_copy(deep=True)
+
+    def revoke_session(self, token_hash: str, *, revoked_at: datetime) -> bool:
+        with self._lock:
+            sess = self._sessions.get(token_hash)
+            if sess is None or sess.revoked_at is not None:
+                return False
+            sess.revoked_at = revoked_at
+            return True
+
+    def revoke_user_sessions(self, user_id: str, *, revoked_at: datetime) -> int:
+        with self._lock:
+            count = 0
+            for sess in self._sessions.values():
+                if sess.user_id == user_id and sess.revoked_at is None:
+                    sess.revoked_at = revoked_at
+                    count += 1
+            return count
+
+    # --- Event Membership & Invitations ---
+    def list_events_for_user(
+        self, user_id: str, *, limit: int = 100, cursor: Optional[str] = None
+    ) -> PageResult[tuple[Event, EventRole]]:
+        with self._lock:
+            pairs: list[tuple[Event, EventRole]] = []
+            for event in sorted(
+                self._events.values(), key=lambda x: (x.created_at, x.event_id)
+            ):
+                member = self._members.get(event.event_id, {}).get(user_id)
+                if member is not None:
+                    pairs.append((event.model_copy(deep=True), member.role))
+            return _paginate(pairs, limit=limit, cursor=cursor)
+
+    def upsert_event_member(self, member: EventMember) -> EventMember:
+        with self._lock:
+            if member.event_id not in self._events:
+                raise KeyError(f"Event '{member.event_id}' not found")
+            user = self._users.get(member.user_id)
+            stored = member.model_copy(
+                update={
+                    "email": user.email if user else member.email,
+                    "display_name": user.display_name if user else member.display_name,
+                },
+                deep=True,
+            )
+            self._members[member.event_id][member.user_id] = stored
+            return stored.model_copy(deep=True)
+
+    def get_event_member(self, event_id: str, user_id: str) -> Optional[EventMember]:
+        with self._lock:
+            m = self._members.get(event_id, {}).get(user_id)
+            if m is None:
+                return None
+            u = self._users.get(user_id)
+            return m.model_copy(
+                update={
+                    "email": u.email if u else m.email,
+                    "display_name": u.display_name if u else m.display_name,
+                },
+                deep=True,
+            )
+
+    def list_event_members(self, event_id: str) -> list[EventMember]:
+        with self._lock:
+            items = []
+            for m in self._members.get(event_id, {}).values():
+                u = self._users.get(m.user_id)
+                items.append(
+                    m.model_copy(
+                        update={
+                            "email": u.email if u else m.email,
+                            "display_name": u.display_name if u else m.display_name,
+                        },
+                        deep=True,
+                    )
+                )
+            return sorted(items, key=lambda x: (x.joined_at, (x.email or "").lower()))
+
+    def delete_event_member(self, event_id: str, user_id: str) -> bool:
+        with self._lock:
+            bucket = self._members.get(event_id)
+            if not bucket or user_id not in bucket:
+                return False
+            del bucket[user_id]
+            return True
+
+    def _hydrate_invitation(self, inv: EventInvitation) -> EventInvitation:
+        ev = self._events.get(inv.event_id)
+        inviter = self._users.get(inv.invited_by_user_id)
+        return inv.model_copy(
+            update={
+                "event_name": ev.name if ev else inv.event_name,
+                "invited_by_name": inviter.display_name if inviter else inv.invited_by_name,
+            },
+            deep=True,
+        )
+
+    def create_invitation(
+        self, invitation: EventInvitation, token_hash: str
+    ) -> EventInvitation:
+        with self._lock:
+            if invitation.event_id not in self._events:
+                raise KeyError(f"Event '{invitation.event_id}' not found")
+            stored = invitation.model_copy(deep=True)
+            self._invitations[stored.invitation_id] = stored
+            self._invitation_tokens[token_hash] = stored.invitation_id
+            return self._hydrate_invitation(stored)
+
+    def get_invitation(
+        self, event_id: str, invitation_id: str
+    ) -> Optional[EventInvitation]:
+        with self._lock:
+            inv = self._invitations.get(invitation_id)
+            if inv is None or inv.event_id != event_id:
+                return None
+            return self._hydrate_invitation(inv)
+
+    def get_invitation_by_token_hash(
+        self, token_hash: str, *, for_update: bool = False
+    ) -> Optional[EventInvitation]:
+        with self._lock:
+            inv_id = self._invitation_tokens.get(token_hash)
+            if inv_id is None:
+                return None
+            inv = self._invitations.get(inv_id)
+            return self._hydrate_invitation(inv) if inv else None
+
+    def update_invitation(self, invitation: EventInvitation) -> EventInvitation:
+        with self._lock:
+            if invitation.invitation_id not in self._invitations:
+                raise KeyError(f"Invitation '{invitation.invitation_id}' not found")
+            stored = invitation.model_copy(deep=True)
+            self._invitations[stored.invitation_id] = stored
+            return self._hydrate_invitation(stored)
+
+    def list_event_invitations(self, event_id: str) -> list[EventInvitation]:
+        with self._lock:
+            items = [
+                self._hydrate_invitation(i)
+                for i in self._invitations.values()
+                if i.event_id == event_id
+            ]
+            return sorted(items, key=lambda x: x.created_at, reverse=True)
+
+    def list_pending_invitations_for_email(
+        self, email: str, *, now: datetime
+    ) -> list[EventInvitation]:
+        needle = email.strip().lower()
+        with self._lock:
+            items = [
+                self._hydrate_invitation(i)
+                for i in self._invitations.values()
+                if i.email.lower() == needle
+                and i.status == InvitationStatus.PENDING
+                and i.expires_at > now
+            ]
+            return sorted(items, key=lambda x: x.created_at, reverse=True)
 
     # --- Aggregated Workspace ---
     def get_event_workspace(self, event_id: str) -> Optional[EventWorkspace]:
