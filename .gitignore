@@ -22,3 +22,11 @@ frontend/.vite/
 .env.*
 !.env.example
 .DS_Store
+
+# Terraform local state & provider plugins (keep secrets/state out of git)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log

@@ -42,7 +42,7 @@ from app.models.domain import (
 class HealthResponse(BaseModel):
     """Health check payload for GET /api/v1/health."""
 
-    status: Literal["ok"] = "ok"
+    status: Literal["ok", "degraded"] = "ok"
     service: str
     version: str
     environment: str

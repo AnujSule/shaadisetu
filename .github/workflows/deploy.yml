@@ -1,0 +1,67 @@
+name: Deploy to AWS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  deploy:
+    name: Build & Deploy ShaadiSetu
+    runs-on: ubuntu-latest
+    if: vars.ECR_REPOSITORY != '' && secrets.AWS_DEPLOY_ROLE_ARN != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU & Buildx for ARM64
+        uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build & Push Backend Image (ARM64)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:latest
+
+      - name: Deploy Updated Task Definition to ECS
+        run: |
+          IMAGE_URI="${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}"
+          TASK_DEF_JSON="$(aws ecs describe-task-definition --task-definition "${{ vars.ECS_TASK_FAMILY }}" --query 'taskDefinition')"
+          NEW_TASK_DEF="$(echo "${TASK_DEF_JSON}" | python3 -c "import json,sys; d=json.load(sys.stdin); d['containerDefinitions'][0]['image']='${IMAGE_URI}'; [d.pop(k,None) for k in ('taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy')]; print(json.dumps(d))")"
+          NEW_ARN="$(aws ecs register-task-definition --cli-input-json "${NEW_TASK_DEF}" --query 'taskDefinition.taskDefinitionArn' --output text)"
+          aws ecs update-service --cluster "${{ vars.ECS_CLUSTER }}" --service "${{ vars.ECS_SERVICE }}" --task-definition "${NEW_ARN}" >/dev/null
+          aws ecs wait services-stable --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}"
+
+      - name: Build & Sync Frontend to S3
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+          aws s3 sync frontend/dist "s3://${{ vars.S3_FRONTEND_BUCKET }}" --delete --cache-control "public,max-age=31536000,immutable" --exclude "index.html"
+          aws s3 cp frontend/dist/index.html "s3://${{ vars.S3_FRONTEND_BUCKET }}/index.html" --cache-control "no-cache,no-store,must-revalidate"
+          aws cloudfront create-invalidation --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" --paths "/*"
