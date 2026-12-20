@@ -1,0 +1,12 @@
+# Copy to infra/terraform/terraform.tfvars (gitignored) to customize deployment settings
+aws_region          = "ap-south-1"
+project_name        = "shaadisetu"
+environment         = "prod"
+alert_email         = "suleanuj2005@gmail.com"
+monthly_budget_usd  = 25
+ecs_cpu             = 512
+ecs_memory          = 1024
+use_fargate_spot    = false
+rds_instance_class  = "db.t4g.micro"
+github_repo         = "AnujSule/shaadisetu"
+enable_github_oidc  = true

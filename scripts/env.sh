@@ -36,6 +36,11 @@ export npm_config_userconfig="${ROOT_DIR}/.cache/npmrc"
 export npm_config_update_notifier="false"
 export VITE_CACHE_DIR="${ROOT_DIR}/.cache/vite"
 export TMPDIR="${ROOT_DIR}/.cache/tmp"
+export TF_PLUGIN_CACHE_DIR="${ROOT_DIR}/.cache/terraform"
+export AWS_CONFIG_FILE="${ROOT_DIR}/.local-data/aws/config"
+export AWS_SHARED_CREDENTIALS_FILE="${ROOT_DIR}/.local-data/aws/credentials"
+export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-ap-south-1}"
+export DOCKER_CONFIG="${ROOT_DIR}/.local-data/docker"
 
 mkdir -p \
   "${XDG_CACHE_HOME}" \
@@ -47,7 +52,9 @@ mkdir -p \
   "${npm_config_cache}" \
   "${VITE_CACHE_DIR}" \
   "${TMPDIR}" \
-  "${ROOT_DIR}/.local-data"
+  "${TF_PLUGIN_CACHE_DIR}" \
+  "${ROOT_DIR}/.local-data/aws" \
+  "${ROOT_DIR}/.local-data/docker"
 
 # Prepend workspace-isolated Node.js 22 LTS, uv, and Python 3.11 virtualenv to PATH
 if [[ -d "${ROOT_DIR}/.tools/node/bin" ]]; then

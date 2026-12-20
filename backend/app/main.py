@@ -2,6 +2,9 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
+import time
+import uuid
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +21,8 @@ from app.services.exceptions import (
     UnauthorizedError,
 )
 
+logger = logging.getLogger("shaadisetu.api")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -32,6 +37,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Construct and configure the FastAPI application."""
     cfg = settings or get_settings()
+
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
 
     app = FastAPI(
         title=cfg.app_name,
@@ -48,6 +59,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def request_logging_middleware(request: Request, call_next):
+        request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+        request.state.request_id = request_id
+        start = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        response.headers["X-Request-ID"] = request_id
+        if request.url.path != f"{cfg.api_v1_prefix}/health" or response.status_code >= 400:
+            logger.info(
+                "%s %s status=%s duration_ms=%.1f request_id=%s",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+                request_id,
+            )
+        return response
 
     @app.exception_handler(UnauthorizedError)
     async def handle_unauthorized(_request: Request, exc: UnauthorizedError) -> JSONResponse:
@@ -70,6 +100,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _request: Request, exc: DomainValidationError
     ) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+        logger.exception(
+            "Unhandled server error request_id=%s path=%s",
+            request_id,
+            request.url.path,
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": "Internal server error. Please retry or contact support.",
+                "request_id": request_id,
+            },
+            headers={"X-Request-ID": request_id},
+        )
 
     app.include_router(api_v1_router, prefix=cfg.api_v1_prefix)
     return app
